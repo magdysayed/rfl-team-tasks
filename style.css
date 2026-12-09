@@ -76,3 +76,4 @@ main{padding-block:22px 60px}
 .tm{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;background:var(--panel);border-radius:12px;padding:10px 14px}
 .tm b{margin-right:auto}.tm.off{opacity:.6}
 .btn.sm{padding:6px 12px;font-size:14px;min-height:36px}
+.up .out{display:block;margin-top:6px;color:var(--red)}.reset-pr{color:var(--red)!important;margin-left:6px}

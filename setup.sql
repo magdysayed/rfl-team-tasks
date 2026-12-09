@@ -167,6 +167,8 @@ begin
   select role into cur from members where name = trim(p_name);
   if r = 'lead' and (nr <> 'instructor' or coalesce(cur,'instructor') <> 'instructor') then raise exception 'The lead can only manage instructors'; end if;
   if cur is null and coalesce(p_new_pin,'') = '' then raise exception 'A new person needs a PIN'; end if;
+  if cur = 'owner' and (nr <> 'owner' or not coalesce(p_active,true))
+     and (select count(*) from members where role = 'owner' and active) <= 1 then raise exception 'The platform needs at least one owner'; end if;
   if coalesce(p_new_pin,'') <> '' and length(p_new_pin) < 4 then raise exception 'PIN must be at least 4 digits'; end if;
   insert into members(name, active, role, pin_hash)
   values (trim(p_name), coalesce(p_active,true), nr, crypt(p_new_pin, gen_salt('bf')))
@@ -174,16 +176,72 @@ begin
      pin_hash = case when coalesce(p_new_pin,'') <> '' then excluded.pin_hash else members.pin_hash end;
 end $$;
 
+
+-- anyone can change their own PIN (they must know the current one)
+create or replace function change_my_pin(p_me uuid, p_pin text, p_new_pin text)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if member_role(p_me, p_pin) is null then raise exception 'Your current PIN is wrong'; end if;
+  if length(coalesce(p_new_pin,'')) < 4 then raise exception 'PIN must be at least 4 digits'; end if;
+  update members set pin_hash = crypt(p_new_pin, gen_salt('bf')) where id = p_me;
+end $$;
+
+-- ---------- owner-only controls ----------
+create or replace function owner_check(p_me uuid, p_pin text) returns void
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if coalesce(member_role(p_me, p_pin),'') <> 'owner' then raise exception 'Only the owner can do this'; end if;
+end $$;
+
+create or replace function owner_update_member(p_me uuid, p_pin text, p_id uuid, p_name text, p_role text)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare cur text;
+begin
+  perform owner_check(p_me, p_pin);
+  if p_role not in ('owner','lead','instructor') then raise exception 'Unknown role'; end if;
+  if coalesce(trim(p_name),'') = '' then raise exception 'Name is required'; end if;
+  select role into cur from members where id = p_id;
+  if cur = 'owner' and p_role <> 'owner' and (select count(*) from members where role = 'owner' and active) <= 1 then
+    raise exception 'The platform needs at least one owner'; end if;
+  update members set name = trim(p_name), role = p_role where id = p_id;
+end $$;
+
+create or replace function owner_delete_member(p_me uuid, p_pin text, p_id uuid)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  perform owner_check(p_me, p_pin);
+  if p_id = p_me then raise exception 'You cannot delete yourself'; end if;
+  update tasks set assignees = assignees - p_id::text where assignees ? p_id::text;
+  delete from members where id = p_id;   -- their progress and updates are deleted with them
+end $$;
+
+create or replace function owner_delete_update(p_me uuid, p_pin text, p_id uuid)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  perform owner_check(p_me, p_pin);
+  delete from updates where id = p_id;
+end $$;
+
+create or replace function owner_reset_progress(p_me uuid, p_pin text, p_task text, p_member uuid)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  perform owner_check(p_me, p_pin);
+  delete from progress where task_id = p_task and member_id = p_member;
+end $$;
+
 revoke execute on function member_role(uuid,text) from public, anon, authenticated;
+revoke execute on function owner_check(uuid,text) from public, anon, authenticated;
 grant execute on function list_members(), sign_in(uuid,text), get_data(uuid,text),
   save_progress(uuid,text,text,jsonb,text), add_update(uuid,text,text,text,text,int),
   admin_save_task(uuid,text,jsonb), admin_delete_task(uuid,text,text),
-  admin_save_member(uuid,text,text,boolean,text,text) to anon, authenticated;
+  admin_save_member(uuid,text,text,boolean,text,text),
+  owner_update_member(uuid,text,uuid,text,text), owner_delete_member(uuid,text,uuid),
+  owner_delete_update(uuid,text,uuid), owner_reset_progress(uuid,text,text,uuid), change_my_pin(uuid,text,text) to anon, authenticated;
 
--- ---------- starting people (CHANGE THE PINs before running) ----------
+-- ---------- starting people (CHANGE THE PINs before running; only added if missing) ----------
 create or replace function pg_temp.seed(n text, r text, p text, a boolean) returns void language sql as $$
   insert into members(name, role, pin_hash, active) values (n, r, extensions.crypt(p, extensions.gen_salt('bf')), a)
-  on conflict (name) do update set role = excluded.role, pin_hash = excluded.pin_hash, active = excluded.active;
+  on conflict (name) do nothing;   -- existing people keep their current PIN and role
 $$;
 select pg_temp.seed('Majed', 'owner',      'OWNER_PIN',      true);
 select pg_temp.seed('Magdy', 'lead',       'LEAD_PIN',       true);
@@ -191,7 +249,6 @@ select pg_temp.seed('Milaf', 'instructor', 'INSTRUCTOR_PIN', true);
 select pg_temp.seed('Hamza', 'instructor', 'INSTRUCTOR_PIN', true);
 select pg_temp.seed('Rahaf', 'instructor', 'INSTRUCTOR_PIN', true);
 select pg_temp.seed('Hanan', 'instructor', 'INSTRUCTOR_PIN', true);
-update members set active = false where name = 'Lama';
 
 -- ---------- starting tasks (only added if missing) ----------
 insert into tasks(id, title, descr, items) values

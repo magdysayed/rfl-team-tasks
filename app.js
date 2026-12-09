@@ -22,7 +22,8 @@ const late = t => t.due && t.status !== 'closed' && t.due < today();
 const lastUp = (tid, uid) => { const u = updates.find(x => x.task_id === tid && (!uid || x.member_id === uid)); return u ? u.created_at : 0; };
 
 // ---------- session ----------
-const setRole = r => { role = r; admin = r === 'owner' || r === 'lead'; };
+let owner = false;
+const setRole = r => { role = r; admin = r === 'owner' || r === 'lead'; owner = r === 'owner'; };
 function loadSession(){ try { const s = JSON.parse(localStorage.getItem('rfl_tasks_session2') || 'null'); if (s) { me = s.me; pin = s.pin; setRole(s.role); } } catch(e){} }
 function saveSession(){ try { localStorage.setItem('rfl_tasks_session2', JSON.stringify({me, pin, role})); } catch(e){} }
 function logout(){ try { localStorage.removeItem('rfl_tasks_session2'); localStorage.removeItem('rfl_tasks_session'); } catch(e){} me = pin = null; setRole(null); tasks = []; progress = {}; updates = []; loadAll().catch(() => render()); }
@@ -46,10 +47,15 @@ async function loadAll(){
 const view = () => (location.hash || '#dashboard').slice(1) || 'dashboard';
 function setNav(v){ $('#nav').hidden = !me; document.querySelectorAll('#nav .lead').forEach(a => a.hidden = !admin);
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.v === v || (v.startsWith('task-') && a.dataset.v === 'dashboard')));
-  $('#who').innerHTML = me ? `Signed in as ${esc(nm(me))}${role ? ' ('+esc(ROLE[role]||role)+')' : ''} · <button class="out" id="out">Sign out</button>` : 'Assign. Practise. Report progress.';
-  const o = $('#out'); if (o) o.onclick = logout; }
+  $('#who').innerHTML = me ? `Signed in as ${esc(nm(me))}${role ? ' ('+esc(ROLE[role]||role)+')' : ''} · <button class="out" id="mypin">Change my PIN</button> · <button class="out" id="out">Sign out</button>` : 'Assign. Practise. Report progress.';
+  const o = $('#out'); if (o) o.onclick = logout; const mp = $('#mypin'); if (mp) mp.onclick = () => { location.hash = '#pin'; }; }
 
-function render(){
+function render(){ renderView(); if (owner) wireOwner(); }
+function wireOwner(){
+  app.querySelectorAll('.del-up').forEach(b => b.onclick = () => { if (b.dataset.sure){ rpc('owner_delete_update', {p_id:b.dataset.up}).then(() => toast('Update deleted')).catch(e => toast(e.message || 'Could not delete')); } else { b.dataset.sure = 1; b.textContent = 'Click again to delete'; } });
+  app.querySelectorAll('.reset-pr').forEach(b => b.onclick = () => { if (b.dataset.sure){ rpc('owner_reset_progress', {p_task:b.dataset.t, p_member:b.dataset.u}).then(() => toast('Progress reset')).catch(e => toast(e.message || 'Could not reset')); } else { b.dataset.sure = 1; b.textContent = 'Click again to reset'; } });
+}
+function renderView(){
   if (!sb) return;
   if (!loaded){ app.innerHTML = '<div class="empty"><p>Loading the team tracker…</p></div>'; return; }
   const v = view(); setNav(v);
@@ -57,6 +63,7 @@ function render(){
   if (v === 'new' && admin) return renderForm();
   if (v.startsWith('edit-') && admin) return renderForm(tasks.find(t => t.id === v.slice(5)));
   if (v === 'team' && admin) return renderTeam();
+  if (v === 'pin') return renderPin();
   if (v.startsWith('task-')) return renderTask(tasks.find(t => t.id === v.slice(5)));
   if (v === 'mine' || !admin) return renderMine();
   renderDash();
@@ -75,13 +82,13 @@ function renderLogin(){
 }
 
 function personRows(t){ const a = asg(t); if (!a.length) return '<p class="muted">No one assigned yet. Edit the task to assign people.</p>';
-  return a.map(u => { const p = pct(t,u), s = stateOf(t,u); return `<div class="row"><span>${esc(nm(u))}</span><div class="bar" title="${p}%"><i style="width:${p}%"></i></div><span><span class="chip ${s}">${p}% · ${esc(STATES[s])}</span></span></div>`; }).join(''); }
+  return a.map(u => { const p = pct(t,u), s = stateOf(t,u); return `<div class="row"><span>${esc(nm(u))}</span><div class="bar" title="${p}%"><i style="width:${p}%"></i></div><span><span class="chip ${s}">${p}% · ${esc(STATES[s])}</span>${owner && progress[key(t.id,u)] ? ` <button class="out reset-pr" data-t="${esc(t.id)}" data-u="${esc(u)}">Reset</button>` : ''}</span></div>`; }).join(''); }
 
 function taskCard(t){ const n = (t.items||[]).length; return `<div class="card"><a class="title" href="#task-${esc(t.id)}"><h2>${esc(t.title)}</h2></a>
   <div class="meta">${n} checklist item${n===1?'':'s'} · ${t.due ? 'due '+esc(t.due) : 'no due date'} ${late(t) ? '<span class="chip late">Overdue</span>' : ''} ${t.status==='closed' ? '<span class="chip done">Closed</span>' : ''} · last update ${esc(ago(lastUp(t.id)))}</div>${personRows(t)}</div>`; }
 
 function feedHtml(list, title){ return `<div class="feed"><h2>${esc(title)}</h2>${list.length ? list.slice(0,25).map(u => { const t = tasks.find(x => x.id === u.task_id);
-  return `<div class="up"><div class="h"><span>${esc(nm(u.member_id))} · ${esc(t ? t.title : 'Task')}</span><span>${u.state ? `<span class="chip ${esc(u.state)}">${esc(STATES[u.state]||u.state)}</span> ` : ''}${esc(ago(u.created_at))}</span></div>${u.text ? `<p>${esc(u.text)}</p>` : ''}</div>`; }).join('') : '<p class="muted">No updates yet. Updates from instructors appear here.</p>'}</div>`; }
+  return `<div class="up"><div class="h"><span>${esc(nm(u.member_id))} · ${esc(t ? t.title : 'Task')}</span><span>${u.state ? `<span class="chip ${esc(u.state)}">${esc(STATES[u.state]||u.state)}</span> ` : ''}${esc(ago(u.created_at))}</span></div>${u.text ? `<p>${esc(u.text)}</p>` : ''}${owner ? `<button class="out del-up" data-up="${esc(u.id)}">Delete</button>` : ''}</div>`; }).join('') : '<p class="muted">No updates yet. Updates from instructors appear here.</p>'}</div>`; }
 
 function renderDash(){
   const open = tasks.filter(t => t.status !== 'closed'), people = new Set(); open.forEach(t => asg(t).forEach(u => people.add(u)));
@@ -165,25 +172,53 @@ function renderForm(t){
       toast(t ? 'Task saved' : 'Task created'); location.hash = '#task-'+id; } catch(err){ toast('Could not save the task'); } });
 }
 
+function renderPin(){
+  app.innerHTML = `<form class="form" id="pf" style="max-width:440px"><h2 style="font-size:24px">Change my PIN</h2>
+    <label for="p0">Current PIN</label><input id="p0" type="password" inputmode="numeric" required autocomplete="current-password">
+    <label for="p1">New PIN (at least 4 digits)</label><input id="p1" type="password" inputmode="numeric" required autocomplete="new-password">
+    <label for="p2">Repeat new PIN</label><input id="p2" type="password" inputmode="numeric" required autocomplete="new-password">
+    <div class="actions"><button class="btn" type="submit">Save new PIN</button><a class="btn ghost" style="text-decoration:none;display:inline-flex;align-items:center" href="#mine">Cancel</a></div><div class="err" id="pe"></div></form>`;
+  $('#pf').addEventListener('submit', async e => { e.preventDefault(); const c = $('#p0').value.trim(), n = $('#p1').value.trim();
+    if (n.length < 4){ $('#pe').textContent = 'The new PIN needs at least 4 digits.'; return; }
+    if (n !== $('#p2').value.trim()){ $('#pe').textContent = 'The two new PINs are different.'; return; }
+    const { error } = await sb.rpc('change_my_pin', {p_me: me, p_pin: c, p_new_pin: n});
+    if (error){ $('#pe').textContent = /wrong/i.test(error.message) ? 'Your current PIN is wrong.' : error.message; return; }
+    pin = n; saveSession(); toast('Your PIN was changed'); location.hash = admin ? '#dashboard' : '#mine'; });
+}
+
 function renderTeam(){
-  const canEdit = m => role === 'owner' || m.role === 'instructor';
-  const roleSel = (id, cur) => role === 'owner' ? `<select id="${id}">${['instructor','lead','owner'].map(r => `<option value="${r}" ${cur===r?'selected':''}>${r}</option>`).join('')}</select>` : '';
-  app.innerHTML = `<div class="form"><h2 style="font-size:24px">Team</h2><p class="muted">Each person signs in with their own name and PIN. Instructors only see tasks assigned to them.</p>
-    <div class="team">${members.map((m,i) => `<div class="tm ${m.active ? '' : 'off'}"><b>${esc(m.name)}</b><span class="chip">${esc(m.role)}</span>${m.active ? '' : '<span class="muted">hidden</span>'}
+  const canEdit = m => owner || m.role === 'instructor';
+  const roleSel = (cls, cur, i) => `<select class="${cls}" ${i !== undefined ? `data-i="${i}"` : ''}>${['instructor','lead','owner'].map(r => `<option value="${r}" ${cur===r?'selected':''}>${r}</option>`).join('')}</select>`;
+  app.innerHTML = `<div class="form" style="max-width:820px"><h2 style="font-size:24px">Team</h2><p class="muted">Each person signs in with their own name and PIN. Instructors only see tasks assigned to them.${owner ? ' As owner you can change roles, rename, reset PINs, remove or delete anyone.' : ' You can add, remove and reset PINs for instructors.'}</p>
+    <div class="team">${members.map((m,i) => `<div class="tm ${m.active ? '' : 'off'}"><b>${esc(m.name)}${m.id === me ? ' <small class="muted">(you)</small>' : ''}</b>
+      ${owner ? roleSel('rsel', m.role, i) : `<span class="chip">${esc(m.role)}</span>`}${m.active ? '' : '<span class="muted">removed</span>'}
+      ${owner ? `<button class="btn ghost sm" data-ren="${i}">Rename</button>` : ''}
+      ${canEdit(m) ? `<button class="btn ghost sm" data-pin="${i}">New PIN</button>` : ''}
       ${canEdit(m) && m.id !== me ? `<button class="btn ghost sm" data-tog="${i}">${m.active ? 'Remove' : 'Restore'}</button>` : ''}
-      ${canEdit(m) ? `<button class="btn ghost sm" data-pin="${i}">New PIN</button>` : ''}</div>`).join('')}</div>
+      ${owner && m.id !== me ? `<button class="btn warn sm" data-del="${i}">Delete</button>` : ''}</div>`).join('')}</div>
+    <p class="muted">“Remove” hides a person from the sign-in list and keeps their history. “Delete” erases the person with all their progress and updates.</p>
     <h3 style="margin-top:20px">Add a person</h3>
     <label for="nn">Name</label><input id="nn" maxlength="60" placeholder="Name">
     <label for="np">PIN (at least 4 digits)</label><input id="np" inputmode="numeric" maxlength="12" placeholder="e.g. 2026">
-    ${role === 'owner' ? '<label for="nr">Role</label>'+roleSel('nr','instructor') : ''}
+    ${owner ? '<label for="nr">Role</label>'+roleSel('', 'instructor').replace('<select class=""', '<select id="nr"') : ''}
     <div class="actions"><button class="btn" id="add">Add person</button></div></div>`;
-  const save = (m, extra, msg) => rpc('admin_save_member', {p_name:m.name, p_active:m.active, p_role:m.role, p_new_pin:'', ...extra}).then(() => toast(msg)).catch(e => toast(e.message || 'Could not save'));
+  const fail = e => toast((e && e.message) || 'Could not save');
+  const save = (m, extra, msg) => rpc('admin_save_member', {p_name:m.name, p_active:m.active, p_role:m.role, p_new_pin:'', ...extra}).then(() => toast(msg)).catch(fail);
+  app.querySelectorAll('.rsel').forEach(sel => sel.addEventListener('change', () => { const m = members[+sel.dataset.i];
+    rpc('owner_update_member', {p_id:m.id, p_name:m.name, p_role:sel.value}).then(() => toast(m.name+' is now '+sel.value)).catch(e => { fail(e); render(); }); }));
+  app.querySelectorAll('[data-ren]').forEach(b => b.addEventListener('click', () => { const m = members[+b.dataset.ren];
+    const n = (prompt('New name for '+m.name, m.name) || '').trim(); if (!n || n === m.name) return;
+    rpc('owner_update_member', {p_id:m.id, p_name:n, p_role:m.role}).then(() => toast('Renamed to '+n)).catch(fail); }));
   app.querySelectorAll('[data-tog]').forEach(b => b.addEventListener('click', () => { const m = members[+b.dataset.tog]; save(m, {p_active:!m.active}, m.active ? m.name+' removed from the sign-in list' : m.name+' restored'); }));
   app.querySelectorAll('[data-pin]').forEach(b => b.addEventListener('click', () => { const m = members[+b.dataset.pin];
     const p = (prompt('New PIN for '+m.name+' (at least 4 digits)') || '').trim(); if (!p) return;
-    if (m.id === me) { save(m, {p_new_pin:p}, 'PIN changed'); pin = p; saveSession(); } else save(m, {p_new_pin:p}, m.name+'’s PIN changed'); }));
+    if (p.length < 4){ toast('PIN must be at least 4 digits'); return; }
+    rpc('admin_save_member', {p_name:m.name, p_active:m.active, p_role:m.role, p_new_pin:p}).then(() => { if (m.id === me){ pin = p; saveSession(); } toast(m.id === me ? 'Your PIN was changed' : m.name+'’s PIN changed'); }).catch(fail); }));
+  app.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', () => { const m = members[+b.dataset.del];
+    if (!b.dataset.sure){ b.dataset.sure = 1; b.textContent = 'Click again: delete '+m.name+' and all their history'; return; }
+    rpc('owner_delete_member', {p_id:m.id}).then(() => toast(m.name+' deleted')).catch(fail); }));
   $('#add').addEventListener('click', () => { const n = $('#nn').value.trim(), p = $('#np').value.trim(); if (!n || p.length < 4){ toast('Enter a name and a PIN of at least 4 digits'); return; }
-    rpc('admin_save_member', {p_name:n, p_active:true, p_role: role === 'owner' ? $('#nr').value : 'instructor', p_new_pin:p}).then(() => toast(n+' added')).catch(e => toast(e.message || 'Could not add')); });
+    rpc('admin_save_member', {p_name:n, p_active:true, p_role: owner ? $('#nr').value : 'instructor', p_new_pin:p}).then(() => toast(n+' added')).catch(fail); });
 }
 
 // ---------- start ----------
