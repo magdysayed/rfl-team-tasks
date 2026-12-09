@@ -5,7 +5,8 @@ const $ = s => document.querySelector(s), app = $('#app');
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const STATES = {todo:'Not started', doing:'In progress', blocked:'Blocked', done:'Done'};
 const MASCOT = 'assets/mascot.png';
-let sb = null, me = null, pin = null, admin = false;
+let sb = null, me = null, pin = null, role = null, admin = false;
+const ROLE = {owner:'owner', lead:'lead', instructor:'instructor'};
 let members = [], tasks = [], progress = {}, updates = [], loaded = false;
 
 const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 2400); };
@@ -21,30 +22,31 @@ const late = t => t.due && t.status !== 'closed' && t.due < today();
 const lastUp = (tid, uid) => { const u = updates.find(x => x.task_id === tid && (!uid || x.member_id === uid)); return u ? u.created_at : 0; };
 
 // ---------- session ----------
-function loadSession(){ try { const s = JSON.parse(localStorage.getItem('rfl_tasks_session') || 'null'); if (s) { me = s.me; pin = s.pin; admin = s.role === 'admin'; } } catch(e){} }
-function saveSession(role){ try { localStorage.setItem('rfl_tasks_session', JSON.stringify({me, pin, role})); } catch(e){} }
-function logout(){ try { localStorage.removeItem('rfl_tasks_session'); } catch(e){} me = pin = null; admin = false; render(); }
+const setRole = r => { role = r; admin = r === 'owner' || r === 'lead'; };
+function loadSession(){ try { const s = JSON.parse(localStorage.getItem('rfl_tasks_session2') || 'null'); if (s) { me = s.me; pin = s.pin; setRole(s.role); } } catch(e){} }
+function saveSession(){ try { localStorage.setItem('rfl_tasks_session2', JSON.stringify({me, pin, role})); } catch(e){} }
+function logout(){ try { localStorage.removeItem('rfl_tasks_session2'); localStorage.removeItem('rfl_tasks_session'); } catch(e){} me = pin = null; setRole(null); tasks = []; progress = {}; updates = []; loadAll().catch(() => render()); }
 
-async function rpc(fn, args){ const { error } = await sb.rpc(fn, {p_pin: pin, ...args}); if (error) throw error; await loadAll(); }
+async function rpc(fn, args){ const { error } = await sb.rpc(fn, {p_me: me, p_pin: pin, ...args}); if (error) throw error; await loadAll(); }
 
 async function loadAll(){
-  const [m, t, p, u] = await Promise.all([
-    sb.from('members').select('*').order('name'),
-    sb.from('tasks').select('*').order('created_at', {ascending:false}),
-    sb.from('progress').select('*'),
-    sb.from('updates').select('*').order('created_at', {ascending:false}).limit(300)
-  ]);
-  const err = m.error || t.error || p.error || u.error; if (err) throw err;
-  members = m.data; tasks = t.data.sort((a,b) => (a.due||'9999').localeCompare(b.due||'9999'));
-  progress = {}; p.data.forEach(x => progress[key(x.task_id, x.member_id)] = x);
-  updates = u.data; loaded = true; render();
+  if (!me){
+    const { data, error } = await sb.rpc('list_members'); if (error) throw error;
+    members = data.map(m => ({...m, active:true})); tasks = []; progress = {}; updates = []; loaded = true; render(); return;
+  }
+  const { data, error } = await sb.rpc('get_data', {p_me: me, p_pin: pin});
+  if (error){ if (/PIN/i.test(error.message || '')) { toast('Please sign in again'); return logout(); } throw error; }
+  if (data.role !== role){ setRole(data.role); saveSession(); }
+  members = data.members; tasks = data.tasks.sort((a,b) => (a.due||'9999').localeCompare(b.due||'9999'));
+  progress = {}; data.progress.forEach(x => progress[key(x.task_id, x.member_id)] = x);
+  updates = data.updates; loaded = true; render();
 }
 
 // ---------- views ----------
 const view = () => (location.hash || '#dashboard').slice(1) || 'dashboard';
 function setNav(v){ $('#nav').hidden = !me; document.querySelectorAll('#nav .lead').forEach(a => a.hidden = !admin);
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.v === v || (v.startsWith('task-') && a.dataset.v === 'dashboard')));
-  $('#who').innerHTML = me ? `Signed in as ${esc(nm(me))}${admin ? ' (lead)' : ''} · <button class="out" id="out">Sign out</button>` : 'Assign. Practise. Report progress.';
+  $('#who').innerHTML = me ? `Signed in as ${esc(nm(me))}${role ? ' ('+esc(ROLE[role]||role)+')' : ''} · <button class="out" id="out">Sign out</button>` : 'Assign. Practise. Report progress.';
   const o = $('#out'); if (o) o.onclick = logout; }
 
 function render(){
@@ -56,23 +58,23 @@ function render(){
   if (v.startsWith('edit-') && admin) return renderForm(tasks.find(t => t.id === v.slice(5)));
   if (v === 'team' && admin) return renderTeam();
   if (v.startsWith('task-')) return renderTask(tasks.find(t => t.id === v.slice(5)));
-  if (v === 'mine') return renderMine();
+  if (v === 'mine' || !admin) return renderMine();
   renderDash();
 }
 
 function renderLogin(){
   const act = members.filter(m => m.active);
-  app.innerHTML = `<form class="login" id="lf"><img src="${MASCOT}" alt=""><h2>Welcome to Team Tasks</h2><p class="muted">Choose your name and enter the team PIN.</p>
+  app.innerHTML = `<form class="login" id="lf"><img src="${MASCOT}" alt=""><h2>Welcome to Team Tasks</h2><p class="muted">Choose your name and enter your PIN.</p>
     <select id="lm" required><option value="">Your name…</option>${act.map(m => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('')}</select>
     <input id="lp" type="password" inputmode="numeric" placeholder="PIN" required autocomplete="current-password">
     <button class="btn" type="submit">Sign in</button><div class="err" id="le"></div></form>`;
   $('#lf').addEventListener('submit', async e => { e.preventDefault(); const id = $('#lm').value, p = $('#lp').value.trim(); if (!id || !p) return;
-    const { data, error } = await sb.rpc('check_pin', {p_pin: p});
-    if (error || !data){ $('#le').textContent = 'Wrong PIN. Ask your lead for the team PIN.'; return; }
-    me = id; pin = p; admin = data === 'admin'; saveSession(data); location.hash = admin ? '#dashboard' : '#mine'; render(); });
+    const { data, error } = await sb.rpc('sign_in', {p_me: id, p_pin: p});
+    if (error || !data){ $('#le').textContent = 'Wrong PIN. Ask your lead for your PIN.'; return; }
+    me = id; pin = p; setRole(data); saveSession(); location.hash = admin ? '#dashboard' : '#mine'; loaded = false; render(); loadAll().catch(() => toast('Could not load tasks')); });
 }
 
-function personRows(t){ const a = asg(t); if (!a.length) return '<p class="muted">No one assigned yet. Instructors can open the task and press “Join this task”.</p>';
+function personRows(t){ const a = asg(t); if (!a.length) return '<p class="muted">No one assigned yet. Edit the task to assign people.</p>';
   return a.map(u => { const p = pct(t,u), s = stateOf(t,u); return `<div class="row"><span>${esc(nm(u))}</span><div class="bar" title="${p}%"><i style="width:${p}%"></i></div><span><span class="chip ${s}">${p}% · ${esc(STATES[s])}</span></span></div>`; }).join(''); }
 
 function taskCard(t){ const n = (t.items||[]).length; return `<div class="card"><a class="title" href="#task-${esc(t.id)}"><h2>${esc(t.title)}</h2></a>
@@ -93,11 +95,11 @@ function renderDash(){
 }
 
 function renderMine(){
-  const mine = tasks.filter(t => asg(t).includes(me) && t.status !== 'closed'), others = tasks.filter(t => !asg(t).includes(me) && t.status !== 'closed');
+  const mine = tasks.filter(t => asg(t).includes(me) && t.status !== 'closed'), others = [];
   app.innerHTML = `<h2 style="font-size:26px;margin-bottom:6px">My tasks</h2><p class="muted" style="margin-top:0">Open a task to tick items, set your status and send an update.</p>
   ${mine.length ? mine.map(t => { const p = pct(t,me), s = stateOf(t,me); return `<div class="card"><a class="title" href="#task-${esc(t.id)}"><h2>${esc(t.title)}</h2></a><div class="meta">${t.due ? 'due '+esc(t.due) : 'no due date'} ${late(t) ? '<span class="chip late">Overdue</span>' : ''}</div>
     <div class="row" style="grid-template-columns:minmax(0,1fr) 140px"><div class="bar"><i style="width:${p}%"></i></div><span class="chip ${s}">${p}% · ${esc(STATES[s])}</span></div>
-    <div class="actions"><a class="btn" style="text-decoration:none;display:inline-flex;align-items:center" href="#task-${esc(t.id)}">Update progress</a></div></div>`; }).join('') : `<div class="empty"><img src="${MASCOT}" alt=""><p>You have no tasks yet.</p></div>`}
+    <div class="actions"><a class="btn" style="text-decoration:none;display:inline-flex;align-items:center" href="#task-${esc(t.id)}">Update progress</a></div></div>`; }).join('') : `<div class="empty"><img src="${MASCOT}" alt=""><p>You have no tasks yet. New tasks assigned to you will appear here.</p></div>`}
   ${others.length ? `<h3 style="margin:22px 0 8px">Other open tasks</h3>${others.map(t => `<div class="card"><a class="title" href="#task-${esc(t.id)}"><h2>${esc(t.title)}</h2></a><div class="meta">${asg(t).length} assigned · open it to join</div></div>`).join('')}` : ''}`;
 }
 
@@ -109,10 +111,10 @@ function renderTask(t){
      <label class="muted" for="st" style="display:block;margin-top:12px;font-weight:600">My status</label><select id="st">${Object.entries(STATES).map(([k,v]) => `<option value="${k}" ${stateOf(t,me)===k ? 'selected' : ''}>${v}</option>`).join('')}</select>
      <label class="muted" for="msg" style="display:block;margin-top:12px;font-weight:600">Send an update</label><textarea id="msg" rows="3" placeholder="What did you practise? Any problem or question?"></textarea>
      <div class="actions"><button class="btn" id="send">Send update</button></div></div>`
-    : (t.status !== 'closed' ? `<div class="box"><h3>Are you working on this?</h3><p class="muted">Join to get your own checklist and send updates.</p><button class="btn" id="join">Join this task</button></div>` : '');
+    : '';
   const matrix = a.length && items.length ? `<div class="box"><h3>Team checklist</h3><div class="matrix"><table><tr><th>Item</th>${a.map(u => `<th>${esc(nm(u))}</th>`).join('')}</tr>
     ${items.map(i => `<tr><td>${esc(i.label)}</td>${a.map(u => { const q = progress[key(t.id,u)]; return `<td class="c">${q && q.done && q.done[i.id] ? '✓' : ''}</td>`; }).join('')}</tr>`).join('')}</table></div></div>` : '';
-  const lead = admin ? `<div class="box"><h3>Lead tools</h3><div class="actions"><a class="btn ghost" style="text-decoration:none;display:inline-flex;align-items:center" href="#edit-${esc(t.id)}">Edit task & people</a>
+  const lead = admin ? `<div class="box"><h3>Manager tools</h3><div class="actions"><a class="btn ghost" style="text-decoration:none;display:inline-flex;align-items:center" href="#edit-${esc(t.id)}">Edit task & people</a>
     <button class="btn ghost" id="close">${t.status==='closed' ? 'Reopen' : 'Close task'}</button><button class="btn warn" id="del">Delete</button></div><p class="muted" id="delq" hidden>Delete this task and all its progress? <button class="btn warn" id="delyes">Yes, delete</button></p></div>` : '';
   app.innerHTML = `<p><a href="#dashboard" class="muted">← Dashboard</a></p><h2 style="font-size:clamp(24px,4vw,34px)">${esc(t.title)}</h2>
     <p class="muted">${t.due ? 'Due '+esc(t.due) : 'No due date'} ${late(t) ? '<span class="chip late">Overdue</span>' : ''} ${t.status==='closed' ? '<span class="chip done">Closed</span>' : ''}</p>
@@ -123,7 +125,6 @@ function renderTask(t){
     $('#st').addEventListener('change', e => saveProgress(t, {state:e.target.value}, true));
     $('#send').addEventListener('click', () => sendUpdate(t));
   }
-  const j = $('#join'); if (j) j.addEventListener('click', () => rpc('join_task', {p_task:t.id, p_member:me}).then(() => toast('You joined the task')).catch(() => toast('Could not join. Sign in again.')));
   if (admin){
     $('#close').addEventListener('click', () => rpc('admin_save_task', {p_task:{...t, status: t.status==='closed' ? 'open' : 'closed'}}).then(() => toast('Saved')).catch(() => toast('Could not save')));
     $('#del').addEventListener('click', () => { $('#delq').hidden = false; });
@@ -137,13 +138,13 @@ function saveProgress(t, ch, announce){ chain = chain.then(async () => {
   if (ch.item){ if (ch.val) done[ch.item] = true; else delete done[ch.item]; if (state === 'todo') state = 'doing'; }
   if (ch.state) state = ch.state;
   const n = (t.items||[]).length; if (ch.item && n && (t.items||[]).every(i => done[i.id])) state = 'done';
-  try { await rpc('save_progress', {p_task:t.id, p_member:me, p_done:done, p_state:state});
-    if (announce) await rpc('add_update', {p_task:t.id, p_member:me, p_text:'', p_state:state, p_pct:pct(t,me)});
+  try { await rpc('save_progress', {p_task:t.id, p_done:done, p_state:state});
+    if (announce) await rpc('add_update', {p_task:t.id, p_text:'', p_state:state, p_pct:pct(t,me)});
     toast('Progress saved'); } catch(e){ toast('Could not save. Sign out and sign in again.'); render(); } }); }
 
 async function sendUpdate(t){ const m = $('#msg').value.trim(); if (!m){ toast('Write a short update first'); return; }
   const b = $('#send'); b.disabled = true;
-  try { await rpc('add_update', {p_task:t.id, p_member:me, p_text:m, p_state:stateOf(t,me), p_pct:pct(t,me)}); toast('Update sent'); } catch(e){ toast('Could not send. Sign out and sign in again.'); b.disabled = false; } }
+  try { await rpc('add_update', {p_task:t.id, p_text:m, p_state:stateOf(t,me), p_pct:pct(t,me)}); toast('Update sent'); } catch(e){ toast('Could not send. Sign out and sign in again.'); b.disabled = false; } }
 
 function renderForm(t){
   const chosen = new Set(t ? asg(t) : []);
@@ -152,8 +153,8 @@ function renderForm(t){
     <label for="fd">Description and instructions</label><textarea id="fd" rows="4" placeholder="What should instructors do, and how should they report?">${esc(t ? t.descr : '')}</textarea>
     <label for="fdue">Due date</label><input id="fdue" type="date" value="${esc(t && t.due ? t.due : '')}">
     <label for="fi">Checklist (one item per line)</label><textarea id="fi" rows="8" placeholder="Session 1: run all code and tasks&#10;Session 2: ...">${esc(t ? (t.items||[]).map(i => i.label).join('\n') : '')}</textarea>
-    <label>Assign instructors</label><div class="picks">${members.filter(m => m.active).map(m => `<label class="pick"><input type="checkbox" data-id="${esc(m.id)}" ${chosen.has(m.id) ? 'checked' : ''}>${esc(m.name)}</label>`).join('')}</div>
-    <p class="muted">Instructors can also join a task themselves. Add new people on the Team page.</p>
+    <label>Assign people</label><div class="picks">${members.filter(m => m.active && (role === 'owner' || m.role !== 'owner')).map(m => `<label class="pick"><input type="checkbox" data-id="${esc(m.id)}" ${chosen.has(m.id) ? 'checked' : ''}>${esc(m.name)}${m.role !== 'instructor' ? ' <small class="muted">('+esc(m.role)+')</small>' : ''}</label>`).join('')}</div>
+    <p class="muted">Only the people you tick can see this task. Add new people on the Team page.</p>
     <div class="actions"><button class="btn" type="submit">${t ? 'Save changes' : 'Create task'}</button><a class="btn ghost" style="text-decoration:none;display:inline-flex;align-items:center" href="${t ? '#task-'+esc(t.id) : '#dashboard'}">Cancel</a></div></form>`;
   $('#f').addEventListener('submit', async e => { e.preventDefault(); const title = $('#ft').value.trim(); if (!title) return;
     const old = new Map(((t && t.items) || []).map(i => [i.label, i.id]));
@@ -165,12 +166,24 @@ function renderForm(t){
 }
 
 function renderTeam(){
-  app.innerHTML = `<div class="form"><h2 style="font-size:24px">Team</h2><p class="muted">People who can sign in. Share the website link and the team PIN with them.</p>
-    <div class="members">${members.map(m => `<label class="pick"><input type="checkbox" data-n="${esc(m.name)}" ${m.active ? 'checked' : ''}>${esc(m.name)}${m.is_lead ? ' (lead)' : ''}</label>`).join('')}</div>
-    <p class="muted">Untick a person to hide them from the sign-in list.</p>
-    <label for="nn">Add a person</label><input id="nn" maxlength="60" placeholder="Name"><div class="actions"><button class="btn" id="add">Add</button></div></div>`;
-  app.querySelectorAll('.members input').forEach(c => c.addEventListener('change', () => rpc('admin_save_member', {p_name:c.dataset.n, p_active:c.checked}).then(() => toast('Saved')).catch(() => toast('Could not save'))));
-  $('#add').addEventListener('click', () => { const n = $('#nn').value.trim(); if (!n) return; rpc('admin_save_member', {p_name:n, p_active:true}).then(() => toast(n+' added')).catch(() => toast('Could not add')); });
+  const canEdit = m => role === 'owner' || m.role === 'instructor';
+  const roleSel = (id, cur) => role === 'owner' ? `<select id="${id}">${['instructor','lead','owner'].map(r => `<option value="${r}" ${cur===r?'selected':''}>${r}</option>`).join('')}</select>` : '';
+  app.innerHTML = `<div class="form"><h2 style="font-size:24px">Team</h2><p class="muted">Each person signs in with their own name and PIN. Instructors only see tasks assigned to them.</p>
+    <div class="team">${members.map((m,i) => `<div class="tm ${m.active ? '' : 'off'}"><b>${esc(m.name)}</b><span class="chip">${esc(m.role)}</span>${m.active ? '' : '<span class="muted">hidden</span>'}
+      ${canEdit(m) && m.id !== me ? `<button class="btn ghost sm" data-tog="${i}">${m.active ? 'Remove' : 'Restore'}</button>` : ''}
+      ${canEdit(m) ? `<button class="btn ghost sm" data-pin="${i}">New PIN</button>` : ''}</div>`).join('')}</div>
+    <h3 style="margin-top:20px">Add a person</h3>
+    <label for="nn">Name</label><input id="nn" maxlength="60" placeholder="Name">
+    <label for="np">PIN (at least 4 digits)</label><input id="np" inputmode="numeric" maxlength="12" placeholder="e.g. 2026">
+    ${role === 'owner' ? '<label for="nr">Role</label>'+roleSel('nr','instructor') : ''}
+    <div class="actions"><button class="btn" id="add">Add person</button></div></div>`;
+  const save = (m, extra, msg) => rpc('admin_save_member', {p_name:m.name, p_active:m.active, p_role:m.role, p_new_pin:'', ...extra}).then(() => toast(msg)).catch(e => toast(e.message || 'Could not save'));
+  app.querySelectorAll('[data-tog]').forEach(b => b.addEventListener('click', () => { const m = members[+b.dataset.tog]; save(m, {p_active:!m.active}, m.active ? m.name+' removed from the sign-in list' : m.name+' restored'); }));
+  app.querySelectorAll('[data-pin]').forEach(b => b.addEventListener('click', () => { const m = members[+b.dataset.pin];
+    const p = (prompt('New PIN for '+m.name+' (at least 4 digits)') || '').trim(); if (!p) return;
+    if (m.id === me) { save(m, {p_new_pin:p}, 'PIN changed'); pin = p; saveSession(); } else save(m, {p_new_pin:p}, m.name+'’s PIN changed'); }));
+  $('#add').addEventListener('click', () => { const n = $('#nn').value.trim(), p = $('#np').value.trim(); if (!n || p.length < 4){ toast('Enter a name and a PIN of at least 4 digits'); return; }
+    rpc('admin_save_member', {p_name:n, p_active:true, p_role: role === 'owner' ? $('#nr').value : 'instructor', p_new_pin:p}).then(() => toast(n+' added')).catch(e => toast(e.message || 'Could not add')); });
 }
 
 // ---------- start ----------

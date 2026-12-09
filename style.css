@@ -72,3 +72,7 @@ main{padding-block:22px 60px}
 [hidden]{display:none!important}
 main{padding-block:22px 60px}
 @media(max-width:600px){nav{width:100%}.top .t{flex:1 1 60%}}
+.team{display:grid;gap:8px;margin-top:10px}
+.tm{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;background:var(--panel);border-radius:12px;padding:10px 14px}
+.tm b{margin-right:auto}.tm.off{opacity:.6}
+.btn.sm{padding:6px 12px;font-size:14px;min-height:36px}

@@ -1,6 +1,10 @@
--- RFL Team Tasks: one-time Supabase setup
--- 1) Change the two PINs below (team PIN for instructors, admin PIN for the lead)
--- 2) Paste this whole file into Supabase > SQL Editor > New query, then press Run
+-- RFL Team Tasks: Supabase setup (safe to run again; it also upgrades older versions)
+-- Every person has their own PIN and a role:
+--   owner      : sees everything, manages everyone, can assign any task to anyone (including the lead)
+--   lead       : sees everything, creates tasks, assigns instructors, manages instructors
+--   instructor : sees ONLY the tasks assigned to them
+-- Before running: replace the PINs in the "starting people" section at the bottom.
+-- Paste this whole file into Supabase > SQL Editor > New query, then press Run.
 
 create extension if not exists pgcrypto;
 
@@ -8,10 +12,13 @@ create extension if not exists pgcrypto;
 create table if not exists members (
   id uuid primary key default gen_random_uuid(),
   name text not null unique,
-  is_lead boolean not null default false,
   active boolean not null default true,
   created_at timestamptz not null default now()
 );
+alter table members add column if not exists role text not null default 'instructor';
+alter table members add column if not exists pin_hash text;
+alter table members drop column if exists is_lead;
+
 create table if not exists tasks (
   id text primary key,
   title text not null,
@@ -39,104 +46,161 @@ create table if not exists updates (
   pct int,
   created_at timestamptz not null default now()
 );
-create table if not exists settings (key text primary key, value text not null);
+drop table if exists settings;
 
--- ---------- PINs (CHANGE THESE before running) ----------
-insert into settings(key, value) values
-  ('team_pin',  crypt('1234', gen_salt('bf'))),
-  ('admin_pin', crypt('9999', gen_salt('bf')))
-on conflict (key) do update set value = excluded.value;
-
--- ---------- security: everyone can read, writes only through PIN-checked functions ----------
+-- ---------- security: no direct table access at all; everything goes through PIN-checked functions ----------
 alter table members  enable row level security;
 alter table tasks    enable row level security;
 alter table progress enable row level security;
 alter table updates  enable row level security;
-alter table settings enable row level security;   -- no policy: nobody can read PIN hashes
-drop policy if exists r_members on members;   create policy r_members  on members  for select using (true);
-drop policy if exists r_tasks on tasks;       create policy r_tasks    on tasks    for select using (true);
-drop policy if exists r_progress on progress; create policy r_progress on progress for select using (true);
-drop policy if exists r_updates on updates;   create policy r_updates  on updates  for select using (true);
+drop policy if exists r_members on members;
+drop policy if exists r_tasks on tasks;
+drop policy if exists r_progress on progress;
+drop policy if exists r_updates on updates;
+revoke all on members, tasks, progress, updates from anon, authenticated;
 
-grant usage on schema public to anon, authenticated;
-grant select on members, tasks, progress, updates to anon, authenticated;
-revoke insert, update, delete on members, tasks, progress, updates from anon, authenticated;
-revoke all on settings from anon, authenticated;
+-- old function signatures (earlier version)
+drop function if exists check_pin(text);
+drop function if exists pin_role(text);
+drop function if exists save_progress(text,text,uuid,jsonb,text);
+drop function if exists add_update(text,text,uuid,text,text,int);
+drop function if exists join_task(text,text,uuid);
+drop function if exists admin_save_task(text,jsonb);
+drop function if exists admin_delete_task(text,text);
+drop function if exists admin_save_member(text,text,boolean);
 
-create or replace function pin_role(p_pin text) returns text
-language sql security definer set search_path = public, extensions as $$
-  select case
-    when exists (select 1 from settings where key='admin_pin' and value = crypt(p_pin, value)) then 'admin'
-    when exists (select 1 from settings where key='team_pin'  and value = crypt(p_pin, value)) then 'team'
-    else null end;
+-- who is calling? returns their role, or null when the name/PIN pair is wrong
+create or replace function member_role(p_me uuid, p_pin text) returns text
+language sql stable security definer set search_path = public, extensions as $$
+  select role from members where id = p_me and active and pin_hash is not null and pin_hash = crypt(p_pin, pin_hash);
 $$;
 
-create or replace function check_pin(p_pin text) returns text
-language sql security definer set search_path = public, extensions as $$ select pin_role(p_pin); $$;
+-- names for the sign-in list (no PINs, no roles)
+create or replace function list_members() returns table(id uuid, name text)
+language sql stable security definer set search_path = public as $$
+  select id, name from members where active order by name;
+$$;
 
-create or replace function save_progress(p_pin text, p_task text, p_member uuid, p_done jsonb, p_state text)
+create or replace function sign_in(p_me uuid, p_pin text) returns text
+language sql stable security definer set search_path = public, extensions as $$ select member_role(p_me, p_pin); $$;
+
+-- everything the caller is allowed to see, in one call
+create or replace function get_data(p_me uuid, p_pin text) returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+declare r text; mgr boolean;
+begin
+  r := member_role(p_me, p_pin);
+  if r is null then raise exception 'Wrong PIN'; end if;
+  mgr := r in ('owner','lead');
+  return jsonb_build_object(
+    'role', r,
+    'members', (select coalesce(jsonb_agg(jsonb_build_object('id',m.id,'name',m.name,'active',m.active,'role',case when mgr then m.role end) order by m.name),'[]')
+                from members m where mgr or m.active),
+    'tasks', (select coalesce(jsonb_agg(to_jsonb(t) order by t.created_at desc),'[]') from tasks t
+              where mgr or t.assignees ? p_me::text),
+    'progress', (select coalesce(jsonb_agg(to_jsonb(p)),'[]') from progress p join tasks t on t.id = p.task_id
+              where mgr or t.assignees ? p_me::text),
+    'updates', (select coalesce(jsonb_agg(to_jsonb(u) order by u.created_at desc),'[]') from (
+                 select u.* from updates u join tasks t on t.id = u.task_id
+                 where mgr or t.assignees ? p_me::text order by u.created_at desc limit 300) u)
+  );
+end $$;
+
+create or replace function save_progress(p_me uuid, p_pin text, p_task text, p_done jsonb, p_state text)
 returns void language plpgsql security definer set search_path = public, extensions as $$
 begin
-  if pin_role(p_pin) is null then raise exception 'Wrong PIN'; end if;
+  if member_role(p_me, p_pin) is null then raise exception 'Wrong PIN'; end if;
+  if not exists (select 1 from tasks where id = p_task and assignees ? p_me::text) then raise exception 'Not your task'; end if;
   insert into progress(task_id, member_id, done, state, updated_at)
-  values (p_task, p_member, coalesce(p_done,'{}'::jsonb), coalesce(p_state,'todo'), now())
+  values (p_task, p_me, coalesce(p_done,'{}'::jsonb), coalesce(p_state,'todo'), now())
   on conflict (task_id, member_id) do update set done = excluded.done, state = excluded.state, updated_at = now();
 end $$;
 
-create or replace function add_update(p_pin text, p_task text, p_member uuid, p_text text, p_state text, p_pct int)
+create or replace function add_update(p_me uuid, p_pin text, p_task text, p_text text, p_state text, p_pct int)
 returns void language plpgsql security definer set search_path = public, extensions as $$
+declare r text;
 begin
-  if pin_role(p_pin) is null then raise exception 'Wrong PIN'; end if;
-  insert into updates(task_id, member_id, text, state, pct) values (p_task, p_member, left(coalesce(p_text,''),1500), p_state, p_pct);
+  r := member_role(p_me, p_pin);
+  if r is null then raise exception 'Wrong PIN'; end if;
+  if r = 'instructor' and not exists (select 1 from tasks where id = p_task and assignees ? p_me::text) then raise exception 'Not your task'; end if;
+  insert into updates(task_id, member_id, text, state, pct) values (p_task, p_me, left(coalesce(p_text,''),1500), p_state, p_pct);
 end $$;
 
-create or replace function join_task(p_pin text, p_task text, p_member uuid)
+create or replace function admin_save_task(p_me uuid, p_pin text, p_task jsonb)
 returns void language plpgsql security definer set search_path = public, extensions as $$
+declare r text; a jsonb; owners jsonb;
 begin
-  if pin_role(p_pin) is null then raise exception 'Wrong PIN'; end if;
-  update tasks set assignees = assignees || to_jsonb(p_member::text)
-  where id = p_task and not (assignees ? p_member::text);
-end $$;
-
-create or replace function admin_save_task(p_pin text, p_task jsonb)
-returns void language plpgsql security definer set search_path = public, extensions as $$
-begin
-  if pin_role(p_pin) is distinct from 'admin' then raise exception 'Admin PIN required'; end if;
+  r := member_role(p_me, p_pin);
+  if r is null or r not in ('owner','lead') then raise exception 'Only the owner or lead can manage tasks'; end if;
+  a := coalesce(p_task->'assignees','[]'::jsonb);
+  if r = 'lead' then
+    -- the lead cannot add or remove the owner; keep whatever the owner set for themselves
+    select coalesce(jsonb_agg(x),'[]') into a from jsonb_array_elements(a) x
+      where not exists (select 1 from members m where m.id::text = x #>> '{}' and m.role = 'owner');
+    select coalesce(jsonb_agg(x),'[]') into owners from tasks t, jsonb_array_elements(t.assignees) x
+      where t.id = p_task->>'id' and exists (select 1 from members m where m.id::text = x #>> '{}' and m.role = 'owner');
+    a := a || coalesce(owners,'[]'::jsonb);
+  end if;
   insert into tasks(id, title, descr, due, items, assignees, status)
   values (p_task->>'id', p_task->>'title', coalesce(p_task->>'descr',''), nullif(p_task->>'due','')::date,
-          coalesce(p_task->'items','[]'::jsonb), coalesce(p_task->'assignees','[]'::jsonb), coalesce(p_task->>'status','open'))
+          coalesce(p_task->'items','[]'::jsonb), a, coalesce(p_task->>'status','open'))
   on conflict (id) do update set title=excluded.title, descr=excluded.descr, due=excluded.due,
      items=excluded.items, assignees=excluded.assignees, status=excluded.status;
 end $$;
 
-create or replace function admin_delete_task(p_pin text, p_id text)
+create or replace function admin_delete_task(p_me uuid, p_pin text, p_id text)
 returns void language plpgsql security definer set search_path = public, extensions as $$
 begin
-  if pin_role(p_pin) is distinct from 'admin' then raise exception 'Admin PIN required'; end if;
+  if coalesce(member_role(p_me, p_pin),'') not in ('owner','lead') then raise exception 'Only the owner or lead can delete tasks'; end if;
   delete from tasks where id = p_id;
 end $$;
 
-create or replace function admin_save_member(p_pin text, p_name text, p_active boolean)
+-- add or edit a person. p_new_pin: leave empty to keep the current PIN.
+-- owner: can change anyone. lead: can add and edit instructors only.
+create or replace function admin_save_member(p_me uuid, p_pin text, p_name text, p_active boolean, p_role text, p_new_pin text)
 returns void language plpgsql security definer set search_path = public, extensions as $$
+declare r text; cur text; nr text := coalesce(nullif(p_role,''),'instructor');
 begin
-  if pin_role(p_pin) is distinct from 'admin' then raise exception 'Admin PIN required'; end if;
-  insert into members(name, active) values (trim(p_name), coalesce(p_active,true))
-  on conflict (name) do update set active = excluded.active;
+  r := member_role(p_me, p_pin);
+  if r is null or r not in ('owner','lead') then raise exception 'Only the owner or lead can manage people'; end if;
+  if nr not in ('owner','lead','instructor') then raise exception 'Unknown role'; end if;
+  select role into cur from members where name = trim(p_name);
+  if r = 'lead' and (nr <> 'instructor' or coalesce(cur,'instructor') <> 'instructor') then raise exception 'The lead can only manage instructors'; end if;
+  if cur is null and coalesce(p_new_pin,'') = '' then raise exception 'A new person needs a PIN'; end if;
+  if coalesce(p_new_pin,'') <> '' and length(p_new_pin) < 4 then raise exception 'PIN must be at least 4 digits'; end if;
+  insert into members(name, active, role, pin_hash)
+  values (trim(p_name), coalesce(p_active,true), nr, crypt(p_new_pin, gen_salt('bf')))
+  on conflict (name) do update set active = excluded.active, role = excluded.role,
+     pin_hash = case when coalesce(p_new_pin,'') <> '' then excluded.pin_hash else members.pin_hash end;
 end $$;
 
-grant execute on function check_pin(text), save_progress(text,text,uuid,jsonb,text), add_update(text,text,uuid,text,text,int),
-  join_task(text,text,uuid), admin_save_task(text,jsonb), admin_delete_task(text,text), admin_save_member(text,text,boolean) to anon, authenticated;
-revoke execute on function pin_role(text) from anon, authenticated, public;
+revoke execute on function member_role(uuid,text) from public, anon, authenticated;
+grant execute on function list_members(), sign_in(uuid,text), get_data(uuid,text),
+  save_progress(uuid,text,text,jsonb,text), add_update(uuid,text,text,text,text,int),
+  admin_save_task(uuid,text,jsonb), admin_delete_task(uuid,text,text),
+  admin_save_member(uuid,text,text,boolean,text,text) to anon, authenticated;
 
--- ---------- starting data ----------
-insert into members(name, is_lead) values ('Magdy', true), ('Milaf', false), ('Hamza', false), ('Lama', false)
-on conflict (name) do nothing;
+-- ---------- starting people (CHANGE THE PINs before running) ----------
+create or replace function pg_temp.seed(n text, r text, p text, a boolean) returns void language sql as $$
+  insert into members(name, role, pin_hash, active) values (n, r, extensions.crypt(p, extensions.gen_salt('bf')), a)
+  on conflict (name) do update set role = excluded.role, pin_hash = excluded.pin_hash, active = excluded.active;
+$$;
+select pg_temp.seed('Majed', 'owner',      'OWNER_PIN',      true);
+select pg_temp.seed('Magdy', 'lead',       'LEAD_PIN',       true);
+select pg_temp.seed('Milaf', 'instructor', 'INSTRUCTOR_PIN', true);
+select pg_temp.seed('Hamza', 'instructor', 'INSTRUCTOR_PIN', true);
+select pg_temp.seed('Rahaf', 'instructor', 'INSTRUCTOR_PIN', true);
+select pg_temp.seed('Hanan', 'instructor', 'INSTRUCTOR_PIN', true);
+update members set active = false where name = 'Lama';
 
+-- ---------- starting tasks (only added if missing) ----------
 insert into tasks(id, title, descr, items) values
 ('quarky-explorer-practice', 'Practise the Quarky Explorer Path (ages 9-12)',
  'Open each session deck, read the speaker notes and practise the full session yourself: build the robot, run every code example and try all three tasks. Tick each session when done. Send an update after each practice day: what worked, any problem with code, parts or timing, and questions for the team.',
- '[{"id": "l1s1", "label": "L1 S1: Meet Quarky. Build the robot, run every code example and all 3 tasks"}, {"id": "l1s2", "label": "L1 S2: Pixel Artist. Build the robot, run every code example and all 3 tasks"}, {"id": "l1s3", "label": "L1 S3: Buttons, Touch & Upload Mode. Build the robot, run every code example and all 3 tasks"}, {"id": "l1s4", "label": "L1 S4: Let''s Move!. Build the robot, run every code example and all 3 tasks"}, {"id": "l1s5", "label": "L1 S5: Wireless Driver. Build the robot, run every code example and all 3 tasks"}, {"id": "l1s6", "label": "L1 S6: Final: Quarky Delivery Rover. Build the robot, run every code example and all 3 tasks"}, {"id": "l2s1", "label": "L2 S1: Infrared Eyes. Build the robot, run every code example and all 3 tasks"}, {"id": "l2s2", "label": "L2 S2: Line Follower Robot. Build the robot, run every code example and all 3 tasks"}, {"id": "l2s3", "label": "L2 S3: Robot Pet. Build the robot, run every code example and all 3 tasks"}, {"id": "l2s4", "label": "L2 S4: Ultrasonic Echoes. Build the robot, run every code example and all 3 tasks"}, {"id": "l2s5", "label": "L2 S5: Servo Motors & Radar. Build the robot, run every code example and all 3 tasks"}, {"id": "l2s6", "label": "L2 S6: Final: Autonomous Rescue Explorer. Build the robot, run every code example and all 3 tasks"}, {"id": "l3s1", "label": "L3 S1: Edge Detector Robot. Build the robot, run every code example and all 3 tasks"}, {"id": "l3s2", "label": "L3 S2: Gripper Robot. Build the robot, run every code example and all 3 tasks"}, {"id": "l3s3", "label": "L3 S3: Four-Wheel-Drive Robot. Build the robot, run every code example and all 3 tasks"}, {"id": "l3s4", "label": "L3 S4: Pick & Place Robot. Build the robot, run every code example and all 3 tasks"}, {"id": "l3s5", "label": "L3 S5: Robotic Arms & Coordinates. Build the robot, run every code example and all 3 tasks"}, {"id": "l3s6", "label": "L3 S6: Final: RFL Smart Warehouse. Build the robot, run every code example and all 3 tasks"}]'::jsonb),
+ (select jsonb_agg(jsonb_build_object('id', 'l'||l||'s'||s, 'label', 'L'||l||' S'||s||': build the robot, run every code example and all 3 tasks'))
+  from generate_series(1,3) l, generate_series(1,6) s)),
 ('quarky-pro-practice', 'Practise the Quarky PRO Path (ages 11-13)',
  'Open each session deck, read the speaker notes and practise the full session yourself: build the robot, run every code example and try all three tasks. Tick each session when done. Send an update after each practice day: what worked, any problem with code, parts or timing, and questions for the team.',
- '[{"id": "p1s1", "label": "P1 S1: Precise Moves. Build the robot, run every code example and all 3 tasks"}, {"id": "p1s2", "label": "P1 S2: Data Detective. Build the robot, run every code example and all 3 tasks"}, {"id": "p1s3", "label": "P1 S3: Smooth Operator. Build the robot, run every code example and all 3 tasks"}, {"id": "p1s4", "label": "P1 S4: Junction Master. Build the robot, run every code example and all 3 tasks"}, {"id": "p1s5", "label": "P1 S5: Maze Runner. Build the robot, run every code example and all 3 tasks"}, {"id": "p1s6", "label": "P1 S6: Final: RFL Robo Mission. Build the robot, run every code example and all 3 tasks"}, {"id": "p2s1", "label": "P2 S1: Robot Eyes. Build the robot, run every code example and all 3 tasks"}, {"id": "p2s2", "label": "P2 S2: Teach the Machine. Build the robot, run every code example and all 3 tasks"}, {"id": "p2s3", "label": "P2 S3: Gesture Pilot. Build the robot, run every code example and all 3 tasks"}, {"id": "p2s4", "label": "P2 S4: Talk to Your Robot. Build the robot, run every code example and all 3 tasks"}, {"id": "p2s5", "label": "P2 S5: AI Sorting Station. Build the robot, run every code example and all 3 tasks"}, {"id": "p2s6", "label": "P2 S6: Final: AI Smart City Car. Build the robot, run every code example and all 3 tasks"}, {"id": "p3s1", "label": "P3 S1: Hello, Python. Build the robot, run every code example and all 3 tasks"}, {"id": "p3s2", "label": "P3 S2: Python Robot Control. Build the robot, run every code example and all 3 tasks"}, {"id": "p3s3", "label": "P3 S3: Python Line Follower PRO. Build the robot, run every code example and all 3 tasks"}, {"id": "p3s4", "label": "P3 S4: Quarky in the Cloud. Build the robot, run every code example and all 3 tasks"}, {"id": "p3s5", "label": "P3 S5: Smart Parking System. Build the robot, run every code example and all 3 tasks"}, {"id": "p3s6", "label": "P3 S6: Final: Smart City Innovation Challenge. Build the robot, run every code example and all 3 tasks"}]'::jsonb)
+ (select jsonb_agg(jsonb_build_object('id', 'p'||l||'s'||s, 'label', 'P'||l||' S'||s||': build the robot, run every code example and all 3 tasks'))
+  from generate_series(1,3) l, generate_series(1,6) s))
 on conflict (id) do nothing;
