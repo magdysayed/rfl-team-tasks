@@ -7,7 +7,7 @@
 <meta name="description" content="RFL Academy team task tracker: tasks, checklists and progress updates for instructors.">
 <link rel="icon" href="assets/icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&family=Noto+Kufi+Arabic:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#ffffff,#121a15);--panel:light-dark(#F3F5F4,#1b2620);--soft:light-dark(#D8F5DF,#20382a);--ink:light-dark(#1E2328,#EEF3EF);--dg:light-dark(#246B3A,#7FE29A);--g:#3ECF5E;--gold:#D8B86A;--red:#D9443F;--line:light-dark(#E3EAE5,#2b3a31)}
 *{box-sizing:border-box;min-width:0}
@@ -23,12 +23,13 @@ button,input,select,textarea{font:inherit;font-size:16px}
 <header><div class="wrap top">
 <img src="assets/logo.png" alt="RFL Academy">
 <div class="t"><h1>Team Tasks</h1><p id="who">Assign. Practise. Report progress.</p></div>
-<nav id="nav" hidden><a href="#dashboard" data-v="dashboard" class="lead" hidden>Dashboard</a><a href="#mine" data-v="mine">My tasks</a><a href="#schedule" data-v="schedule">Schedule</a><a href="#new" data-v="new" class="lead" hidden>New task</a><a href="#team" data-v="team" class="lead" hidden>Team</a></nav>
+<button class="langb" id="lang" type="button">العربية</button><nav id="nav" hidden><a href="#dashboard" data-v="dashboard" class="lead" hidden>Dashboard</a><a href="#mine" data-v="mine">My tasks</a><a href="#schedule" data-v="schedule">Schedule</a><a href="#new" data-v="new" class="lead" hidden>New task</a><a href="#team" data-v="team" class="lead" hidden>Team</a></nav>
 </div></header>
 <main class="wrap" id="app"><div class="empty"><p>Loading the team tracker…</p></div></main>
 <div class="toast" id="toast"></div>
 <script src="config.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

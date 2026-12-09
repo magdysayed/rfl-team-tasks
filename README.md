@@ -21,5 +21,6 @@ Live site: https://magdysayed.github.io/rfl-team-tasks/
 - **Owner (Majed):** everything the lead can do, plus on the *Team* page: change anyone's role, rename, set a new PIN, remove or permanently delete people. On a task page he can delete any update and reset anyone's progress.
 - **Owner / lead:** use *Dashboard* to follow everyone, *New task* to create a task and tick who should do it, *Team* to add people, remove them from the sign-in list or set a new PIN, and the task page to edit, close or delete.
 - **Schedule:** Hanan (admin) adds, edits and deletes sessions for every trainer (academy or school, session type, competition, weekly repeat). Majed and Magdy see the full timetable read-only. Each trainer sees only their own sessions and ticks them when done.
+- **Language:** the العربية / English button at the top switches the whole site (Arabic is right-to-left).
 - **Everyone:** *Change my PIN* at the top of the page.
 - **Instructors:** open *My tasks*, tick checklist items, set a status and send an update.

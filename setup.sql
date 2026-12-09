@@ -263,6 +263,8 @@ create table if not exists sessions (
   check (end_time > start_time)
 );
 create index if not exists sessions_day on sessions(day);
+alter table sessions add column if not exists series_no int;      -- 3 in "session 3 of 6"
+alter table sessions add column if not exists series_total int;   -- 6 in "session 3 of 6"
 alter table schools  enable row level security;
 alter table sessions enable row level security;
 revoke all on schools, sessions from anon, authenticated;
@@ -320,6 +322,29 @@ begin
   end loop;
 end $$;
 
+-- add a course: the same session on a list of dates (e.g. 6 sessions, twice a week). Numbered 1..n.
+create or replace function save_sessions(p_me uuid, p_pin text, p_s jsonb, p_days jsonb)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare ser uuid := gen_random_uuid(); n int; i int := 0; d text;
+begin
+  if not sched_editor(p_me, p_pin) then raise exception 'Only the timetable admin can edit the schedule'; end if;
+  if not exists (select 1 from members where id = (p_s->>'trainer_id')::uuid and active) then raise exception 'Choose a trainer'; end if;
+  if (p_s->>'end_time')::time <= (p_s->>'start_time')::time then raise exception 'End time must be after start time'; end if;
+  n := jsonb_array_length(coalesce(p_days,'[]'::jsonb));
+  if n < 1 or n > 80 then raise exception 'Choose between 1 and 80 sessions'; end if;
+  if p_s->>'place' = 'school' and coalesce(trim(p_s->>'school'),'') <> '' then
+    insert into schools(name) values (trim(p_s->>'school')) on conflict do nothing;
+  end if;
+  for d in select value from jsonb_array_elements_text(p_days) order by value loop
+    i := i + 1;
+    insert into sessions(trainer_id, day, start_time, end_time, place, school, kind, competition, notes, series, series_no, series_total, created_by)
+    values ((p_s->>'trainer_id')::uuid, d::date, (p_s->>'start_time')::time, (p_s->>'end_time')::time,
+            coalesce(p_s->>'place','academy'), nullif(trim(coalesce(p_s->>'school','')),''), left(coalesce(p_s->>'kind',''),80),
+            nullif(left(trim(coalesce(p_s->>'competition','')),80),''), left(coalesce(p_s->>'notes',''),500),
+            case when n > 1 then ser end, case when n > 1 then i end, case when n > 1 then n end, p_me);
+  end loop;
+end $$;
+
 -- delete one session, or (p_following = true) this one and the later weeks of the same repeat
 create or replace function delete_session(p_me uuid, p_pin text, p_id uuid, p_following boolean)
 returns void language plpgsql security definer set search_path = public, extensions as $$
@@ -361,7 +386,7 @@ end $$;
 
 revoke execute on function sched_editor(uuid,text) from public, anon, authenticated;
 grant execute on function get_schedule(uuid,text,date,date), save_session(uuid,text,jsonb,int),
-  delete_session(uuid,text,uuid,boolean), set_session_status(uuid,text,uuid,text), save_school(uuid,text,text,boolean) to anon, authenticated;
+  delete_session(uuid,text,uuid,boolean), save_sessions(uuid,text,jsonb,jsonb), set_session_status(uuid,text,uuid,text), save_school(uuid,text,text,boolean) to anon, authenticated;
 
 insert into schools(name) values ('مدارس ميادين المعرفة'), ('مدارس جدارة') on conflict do nothing;
 

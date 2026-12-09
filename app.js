@@ -228,13 +228,13 @@ function renderTeam(){
 const SC = { week:null, data:null, at:0, key:'', mode:null, filter:'', formOpen:false, loading:false };
 const KINDS = ['BricQ Motion','Quarky','SPIKE Essential','SPIKE Prime','Arduino','3D Printing','Competition'];
 const COMPS = ['VEX','FLL','Codeavour','WRO'];
-const DAYN = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const I18 = window.I18N || {days:['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'], short:['Sun','Mon','Tue','Wed','Thu','Fri','Sat'], months:['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'], am:'AM', pm:'PM'};
+const DAYN = I18.days, DSH = I18.short, MON = I18.months;
 const ymd = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 const pd = s => { const [y,m,d] = s.split('-').map(Number); return new Date(y, m-1, d); };
 const addD = (s, n) => { const d = pd(s); d.setDate(d.getDate()+n); return ymd(d); };
 const satOf = s => { const d = pd(s); return addD(s, -((d.getDay()+1) % 7)); };   // weeks start on Saturday
-const t12 = t => { if (!t) return ''; let [h,m] = t.slice(0,5).split(':').map(Number); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return `${h}:${String(m).padStart(2,'0')} ${ap}`; };
+const t12 = t => { if (!t) return ''; let [h,m] = t.slice(0,5).split(':').map(Number); const ap = h >= 12 ? I18.pm : I18.am; h = h % 12 || 12; return `${h}:${String(m).padStart(2,'0')} ${ap}`; };
 const mins = t => { const [h,m] = t.slice(0,5).split(':').map(Number); return h*60+m; };
 const dayLabel = s => { const d = pd(s); return `${DAYN[d.getDay()]} ${d.getDate()} ${MON[d.getMonth()]}`; };
 const sName = x => x.kind === 'Competition' ? (x.competition ? x.competition+' competition' : 'Competition') : (x.kind || 'Session');
@@ -277,12 +277,12 @@ function renderSchedule(fromLoad){
     <div class="stats"><div class="stat"><b>${live.length}</b><span>sessions this week</span></div><div class="stat"><b>${hrs(live)}</b><span>teaching hours</span></div>
     <div class="stat"><b>${live.filter(x => x.status === 'done').length}</b><span>marked done</span></div><div class="stat ${unconf.length ? 'alert' : ''}"><b>${unconf.length}</b><span>finished but not ticked</span></div></div>`;
   const card = (x, showT) => `<button class="${sCls(x)}" data-s="${esc(x.id)}"><span class="tm2">${t12(x.start_time)} – ${t12(x.end_time)}</span>
-     <b>${esc(sName(x))}</b>${showT ? `<span class="who">${esc(tName(x.trainer_id))}</span>` : ''}<span class="pl">${x.place === 'school' ? '🏫 ' : '🏠 '}${esc(sPlace(x))}</span>
+     <b>${esc(sName(x))}${x.series_total ? `<span class="sn">${x.series_no}/${x.series_total}</span>` : ''}</b>${showT ? `<span class="who">${esc(tName(x.trainer_id))}</span>` : ''}<span class="pl">${x.place === 'school' ? '🏫 ' : '🏠 '}${esc(sPlace(x))}</span>
      ${x.notes ? `<span class="nt">${esc(x.notes)}</span>` : ''}${x.status === 'done' ? '<span class="badge ok">✓ Done</span>' : x.status === 'cancelled' ? '<span class="badge no">Cancelled</span>' : ''}</button>`;
   let body = '';
   if (SC.mode === 'table'){
     const tr = D.trainers.filter(t => !SC.filter || t.id === SC.filter);
-    body = `<div class="gridwrap"><table class="sgrid"><thead><tr><th>Trainer</th>${days.map(d => `<th class="${d===td?'today':''}">${esc(DAYN[pd(d).getDay()].slice(0,3))}<small>${pd(d).getDate()} ${MON[pd(d).getMonth()]}</small></th>`).join('')}</tr></thead><tbody>
+    body = `<div class="gridwrap"><table class="sgrid"><thead><tr><th>Trainer</th>${days.map(d => `<th class="${d===td?'today':''}">${esc(DSH[pd(d).getDay()])}<small>${pd(d).getDate()} ${MON[pd(d).getMonth()]}</small></th>`).join('')}</tr></thead><tbody>
       ${tr.map(t => { const mine = D.sessions.filter(x => x.trainer_id === t.id && x.status !== 'cancelled');
         return `<tr><th><b>${esc(t.name)}</b><small>${mine.length} session${mine.length===1?'':'s'} · ${hrs(mine)} h</small></th>${days.map(d => `<td class="${d===td?'today':''}">${D.sessions.filter(x => x.trainer_id === t.id && x.day === d).map(x => card(x,false)).join('')}${ed ? `<button class="addc" data-t="${esc(t.id)}" data-d="${d}" aria-label="Add session for ${esc(t.name)} on ${esc(dayLabel(d))}">+</button>` : ''}</td>`).join('')}</tr>`; }).join('')}
       </tbody></table></div>${tr.length ? '' : '<p class="muted">No trainers yet.</p>'}`;
@@ -314,7 +314,7 @@ function renderSchedule(fromLoad){
 
 function mineCard(x){
   const past = x.day < today() || (x.day === today() && mins(x.end_time) <= new Date().getHours()*60 + new Date().getMinutes());
-  return `<div class="${sCls(x)} mine"><span class="tm2">${t12(x.start_time)} – ${t12(x.end_time)}</span><b>${esc(sName(x))}</b>
+  return `<div class="${sCls(x)} mine"><span class="tm2">${t12(x.start_time)} – ${t12(x.end_time)}</span><b>${esc(sName(x))}${x.series_total ? `<span class="sn">${x.series_no}/${x.series_total}</span>` : ''}</b>
     <span class="pl">${x.place === 'school' ? '🏫 ' : '🏠 '}${esc(sPlace(x))}</span>${x.notes ? `<span class="nt">${esc(x.notes)}</span>` : ''}
     ${x.status === 'cancelled' ? '<span class="badge no">Cancelled</span>' : x.status === 'done' ? `<span class="badge ok">✓ Done</span> <button class="out mark" data-id="${esc(x.id)}" data-to="scheduled">Undo</button>`
       : `<button class="btn sm mark" data-id="${esc(x.id)}" data-to="done">${past ? 'Mark as done' : 'Mark as done'}</button>`}</div>`;
@@ -339,7 +339,7 @@ function overlay(html){
 }
 
 function sessionInfo(x){
-  const {o, close} = overlay(`<h2 style="font-size:22px">${esc(sName(x))}</h2><p><b>${esc(tName(x.trainer_id))}</b><br>${esc(dayLabel(x.day))} · ${t12(x.start_time)} – ${t12(x.end_time)}<br>${x.place === 'school' ? '🏫 ' : '🏠 '}${esc(sPlace(x))}</p>
+  const {o, close} = overlay(`<h2 style="font-size:22px">${esc(sName(x))}${x.series_total ? ` <span class="sn">${x.series_no}/${x.series_total}</span>` : ''}</h2><p><b>${esc(tName(x.trainer_id))}</b><br>${esc(dayLabel(x.day))} · ${t12(x.start_time)} – ${t12(x.end_time)}<br>${x.place === 'school' ? '🏫 ' : '🏠 '}${esc(sPlace(x))}</p>
     ${x.notes ? `<p style="white-space:pre-wrap">${esc(x.notes)}</p>` : ''}<p>Status: <b>${x.status === 'done' ? 'Done' : x.status === 'cancelled' ? 'Cancelled' : 'Scheduled'}</b></p>
     <div class="actions">${x.trainer_id === me && x.status !== 'cancelled' ? `<button class="btn" id="imk">${x.status === 'done' ? 'Undo done' : 'Mark as done'}</button>` : ''}<button class="btn ghost" id="icl">Close</button></div>`);
   o.querySelector('#icl').onclick = close;
@@ -365,7 +365,10 @@ function sessionForm(x, pre){
       <input id="fco" maxlength="80" placeholder="Competition name" value="${compOther ? esc(v.competition) : ''}" ${compOther?'':'hidden'}></div>
     <label for="fno">Notes (optional)</label><input id="fno" maxlength="500" placeholder="Group, level, room, parent contact…" value="${esc(v.notes)}">
     ${x ? `<label for="fsta">Status</label><select id="fsta">${[['scheduled','Scheduled'],['done','Done'],['cancelled','Cancelled']].map(([k,l]) => `<option value="${k}" ${v.status===k?'selected':''}>${l}</option>`).join('')}</select>`
-        : `<label for="frep">Repeat</label><select id="frep"><option value="1">Only this day</option>${[4,8,12,16,24].map(n => `<option value="${n}">Every week for ${n} weeks</option>`).join('')}</select>`}
+        : `<label>How many sessions?</label><div class="chips" id="frp"></div>
+           <div id="frpx" hidden><label>Days of the week</label><div class="chips days" id="fwd">${[6,0,1,2,3,4,5].map(w => `<button type="button" data-v="${w}">${esc(DSH[w])}</button>`).join('')}</div>
+           <label for="fcnt">Number of sessions</label><input id="fcnt" type="number" min="1" max="80" value="1" inputmode="numeric" style="max-width:140px"></div>
+           <div class="rsum" id="frs"></div>`}
     <div class="err" id="fer"></div>
     <div class="actions"><button class="btn" type="submit" id="fsave">${x ? 'Save changes' : 'Add session'}</button><button class="btn ghost" type="button" id="fcan">Cancel</button>
       ${x ? `<span style="flex:1"></span><button class="btn warn" type="button" id="fdel">Delete</button>${x.series ? '<button class="btn warn" type="button" id="fdelf">Delete this and later weeks</button>' : ''}` : ''}</div></form>`);
@@ -379,6 +382,38 @@ function sessionForm(x, pre){
   const dl = () => { const d = q('#fday').value; q('#fdl').textContent = d ? dayLabel(d) : ''; }; q('#fday').oninput = dl; dl();
   q('#fst').onchange = () => { const s = q('#fst').value, e = q('#fen').value; if (s && (!e || e <= s)){ const m = Math.min(mins(s)+90, 23*60+55); q('#fen').value = `${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`; } };
   q('#fcan').onclick = close;
+  // ---- how many sessions (presets) ----
+  const PRE = {
+    academy: [['one',1,1,'Only this day'],['a6x2',6,2,'6 sessions · twice a week'],['a6x1',6,1,'6 sessions · once a week'],['a4x1',4,1,'4 sessions · once a week (1 month)'],['custom',0,0,'Custom']],
+    school:  [['one',1,1,'Only this day'],['m1',4,1,'Monthly · once a week (4)'],['m2',8,2,'Monthly · twice a week (8)'],['h1',6,1,'Half semester · once a week (6)'],['h2',12,2,'Half semester · twice a week (12)'],['f1',12,1,'Full semester · once a week (12)'],['f2',24,2,'Full semester · twice a week (24)'],['custom',0,0,'Custom']]
+  };
+  let rp = 'one';
+  const wdOf = d => pd(d).getDay();
+  const selDays = () => [...o.querySelectorAll('#fwd button.on')].map(b => +b.dataset.v);
+  const setDays = ws => o.querySelectorAll('#fwd button').forEach(b => b.classList.toggle('on', ws.includes(+b.dataset.v)));
+  const genDates = () => { const d0 = q('#fday').value; if (!d0) return []; const n = rp === 'one' ? 1 : Math.max(1, Math.min(80, +q('#fcnt').value || 1));
+    if (n === 1) return [d0]; const ws = selDays(); if (!ws.length) return [d0]; const out = []; let d = d0;
+    for (let i = 0; i < 600 && out.length < n; i++){ if (ws.includes(wdOf(d))) out.push(d); d = addD(d, 1); } return out; };
+  const summary = () => { if (!q('#frs')) return; const ds = genDates();
+    q('#frs').innerHTML = ds.length <= 1 ? `<b>1 session</b> · ${esc(ds[0] ? dayLabel(ds[0]) : '')}`
+      : `<b>${ds.length} sessions</b> · ${esc(dayLabel(ds[0]))} → ${esc(dayLabel(ds[ds.length-1]))}<div class="dl">${ds.map((d,i) => `<span>${i+1}. ${esc(dayLabel(d))}</span>`).join('')}</div>`; };
+  const drawPresets = () => { if (!q('#frp')) return; const list = PRE[val('#fpl') === 'school' ? 'school' : 'academy'];
+    if (!list.some(p => p[0] === rp)) rp = 'one';
+    q('#frp').innerHTML = list.map(p => `<button type="button" data-v="${p[0]}" class="${p[0]===rp?'on':''}">${esc(p[3])}</button>`).join('');
+    q('#frp').querySelectorAll('button').forEach(b => b.onclick = () => { rp = b.dataset.v; q('#frp').querySelectorAll('button').forEach(c => c.classList.toggle('on', c === b));
+      const p = list.find(x => x[0] === rp); q('#frpx').hidden = rp === 'one';
+      if (rp !== 'one'){ const w = wdOf(q('#fday').value || today());
+        if (p[1]) q('#fcnt').value = p[1];
+        const freq = p[2] || selDays().length || 1;
+        setDays(freq === 2 ? [w, (w + 3) % 7] : [w]); }
+      summary(); }); };
+  if (q('#frp')){
+    drawPresets(); summary();
+    o.querySelectorAll('#fwd button').forEach(b => b.onclick = () => { if (+b.dataset.v === wdOf(q('#fday').value) && b.classList.contains('on')) return; b.classList.toggle('on'); summary(); });
+    q('#fcnt').oninput = summary;
+    q('#fday').addEventListener('input', () => { if (rp !== 'one'){ const w = wdOf(q('#fday').value); if (!selDays().includes(w)){ const ws = selDays(); ws[0] = w; setDays(ws); } } summary(); });
+    q('#fpl').querySelectorAll('button').forEach(b => b.addEventListener('click', () => { drawPresets(); q('#frpx').hidden = rp === 'one'; summary(); }));
+  }
   let warned = false;
   q('#sfm').onsubmit = async e => { e.preventDefault(); const er = q('#fer'); er.textContent = '';
     const s = { id: x ? x.id : '', trainer_id: val('#ftr'), day: q('#fday').value, start_time: q('#fst').value, end_time: q('#fen').value, place: val('#fpl') || 'academy',
@@ -392,9 +427,11 @@ function sessionForm(x, pre){
     const clash = D.sessions.find(y => y.id !== s.id && y.trainer_id === s.trainer_id && y.day === s.day && y.status !== 'cancelled' && mins(y.start_time) < mins(s.end_time) && mins(s.start_time) < mins(y.end_time));
     if (clash && !warned){ warned = true; er.textContent = `${tName(s.trainer_id)} already has ${sName(clash)} at ${t12(clash.start_time)} – ${t12(clash.end_time)} that day. Press save again to keep both.`; return; }
     const b = q('#fsave'); b.disabled = true;
-    const { error } = await sb.rpc('save_session', {p_me: me, p_pin: pin, p_s: s, p_repeat_weeks: x ? 1 : +q('#frep').value});
+    const ds = x ? [s.day] : genDates();
+    const { error } = ds.length > 1 ? await sb.rpc('save_sessions', {p_me: me, p_pin: pin, p_s: s, p_days: ds})
+                                    : await sb.rpc('save_session', {p_me: me, p_pin: pin, p_s: s, p_repeat_weeks: 1});
     if (error){ er.textContent = error.message || 'Could not save'; b.disabled = false; return; }
-    toast(x ? 'Session saved' : (+(q('#frep') ? q('#frep').value : 1) > 1 ? 'Sessions added for '+q('#frep').value+' weeks' : 'Session added'));
+    toast(x ? 'Session saved' : ds.length > 1 ? `${ds.length} sessions added` : 'Session added');
     if (s.day < SC.week || s.day > addD(SC.week, 6)) SC.week = satOf(s.day);
     o.remove(); SC.formOpen = false; SC.at = 0; loadSched(true); };
   const del = async following => { const { error } = await sb.rpc('delete_session', {p_me: me, p_pin: pin, p_id: x.id, p_following: following});
