@@ -2,7 +2,8 @@
 -- Every person has their own PIN and a role:
 --   owner      : sees everything, manages everyone, can assign any task to anyone (including the lead)
 --   lead       : sees everything, creates tasks, assigns instructors, manages instructors
---   instructor : sees ONLY the tasks assigned to them
+--   admin      : (secretary) manages the timetable for all trainers; sees only tasks assigned to them
+--   instructor : sees ONLY the tasks assigned to them and their own timetable
 -- Before running: replace the PINs in the "starting people" section at the bottom.
 -- Paste this whole file into Supabase > SQL Editor > New query, then press Run.
 
@@ -163,7 +164,7 @@ declare r text; cur text; nr text := coalesce(nullif(p_role,''),'instructor');
 begin
   r := member_role(p_me, p_pin);
   if r is null or r not in ('owner','lead') then raise exception 'Only the owner or lead can manage people'; end if;
-  if nr not in ('owner','lead','instructor') then raise exception 'Unknown role'; end if;
+  if nr not in ('owner','lead','admin','instructor') then raise exception 'Unknown role'; end if;
   select role into cur from members where name = trim(p_name);
   if r = 'lead' and (nr <> 'instructor' or coalesce(cur,'instructor') <> 'instructor') then raise exception 'The lead can only manage instructors'; end if;
   if cur is null and coalesce(p_new_pin,'') = '' then raise exception 'A new person needs a PIN'; end if;
@@ -198,7 +199,7 @@ returns void language plpgsql security definer set search_path = public, extensi
 declare cur text;
 begin
   perform owner_check(p_me, p_pin);
-  if p_role not in ('owner','lead','instructor') then raise exception 'Unknown role'; end if;
+  if p_role not in ('owner','lead','admin','instructor') then raise exception 'Unknown role'; end if;
   if coalesce(trim(p_name),'') = '' then raise exception 'Name is required'; end if;
   select role into cur from members where id = p_id;
   if cur = 'owner' and p_role <> 'owner' and (select count(*) from members where role = 'owner' and active) <= 1 then
@@ -238,6 +239,132 @@ grant execute on function list_members(), sign_in(uuid,text), get_data(uuid,text
   owner_update_member(uuid,text,uuid,text,text), owner_delete_member(uuid,text,uuid),
   owner_delete_update(uuid,text,uuid), owner_reset_progress(uuid,text,text,uuid), change_my_pin(uuid,text,text) to anon, authenticated;
 
+
+-- ---------- timetable (schedule of sessions for every trainer) ----------
+create table if not exists schools (
+  name text primary key,
+  created_at timestamptz not null default now()
+);
+create table if not exists sessions (
+  id uuid primary key default gen_random_uuid(),
+  trainer_id uuid not null references members(id) on delete cascade,
+  day date not null,
+  start_time time not null,
+  end_time time not null,
+  place text not null default 'academy',     -- 'academy' or 'school'
+  school text,                               -- school name when place = 'school'
+  kind text not null default '',             -- BricQ Motion, Quarky, SPIKE Prime, Competition ... or free text
+  competition text,                          -- VEX, FLL, Codeavour, WRO or free text when kind = 'Competition'
+  notes text not null default '',
+  status text not null default 'scheduled',  -- scheduled, done, cancelled
+  series uuid,                               -- same value for sessions created together as a weekly repeat
+  created_by uuid references members(id) on delete set null,
+  created_at timestamptz not null default now(),
+  check (end_time > start_time)
+);
+create index if not exists sessions_day on sessions(day);
+alter table schools  enable row level security;
+alter table sessions enable row level security;
+revoke all on schools, sessions from anon, authenticated;
+
+-- only the admin (secretary) edits the timetable; owner and lead see all of it read-only
+create or replace function sched_editor(p_me uuid, p_pin text) returns boolean
+language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(member_role(p_me, p_pin) = 'admin', false);
+$$;
+
+-- timetable between two dates. Admin, owner and lead see everyone (only admin edits); trainers see only their own.
+create or replace function get_schedule(p_me uuid, p_pin text, p_from date, p_to date) returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+declare r text; ed boolean;
+begin
+  r := member_role(p_me, p_pin);
+  if r is null then raise exception 'Wrong PIN'; end if;
+  ed := r in ('owner','lead','admin');   -- ed = can see everyone
+  return jsonb_build_object(
+    'editor', r = 'admin', 'all', ed,
+    'trainers', (select coalesce(jsonb_agg(jsonb_build_object('id',m.id,'name',m.name) order by m.name),'[]') from members m
+                 where m.active and m.role in ('lead','instructor') and (ed or m.id = p_me)),
+    'schools', (select coalesce(jsonb_agg(name order by name),'[]') from schools),
+    'sessions', (select coalesce(jsonb_agg(to_jsonb(x) order by x.day, x.start_time),'[]') from sessions x
+                 where x.day between p_from and p_to and (ed or x.trainer_id = p_me))
+  );
+end $$;
+
+-- add or edit one session. p_repeat_weeks > 1 adds the same session every week (only when adding).
+create or replace function save_session(p_me uuid, p_pin text, p_s jsonb, p_repeat_weeks int)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare sid uuid := nullif(p_s->>'id','')::uuid; ser uuid; n int := greatest(1, least(coalesce(p_repeat_weeks,1), 52)); i int;
+begin
+  if not sched_editor(p_me, p_pin) then raise exception 'Only the timetable admin can edit the schedule'; end if;
+  if not exists (select 1 from members where id = (p_s->>'trainer_id')::uuid and active) then raise exception 'Choose a trainer'; end if;
+  if (p_s->>'end_time')::time <= (p_s->>'start_time')::time then raise exception 'End time must be after start time'; end if;
+  if p_s->>'place' = 'school' and coalesce(trim(p_s->>'school'),'') <> '' then
+    insert into schools(name) values (trim(p_s->>'school')) on conflict do nothing;
+  end if;
+  if sid is not null and exists (select 1 from sessions where id = sid) then
+    update sessions set trainer_id = (p_s->>'trainer_id')::uuid, day = (p_s->>'day')::date,
+      start_time = (p_s->>'start_time')::time, end_time = (p_s->>'end_time')::time,
+      place = coalesce(p_s->>'place','academy'), school = nullif(trim(coalesce(p_s->>'school','')),''),
+      kind = left(coalesce(p_s->>'kind',''),80), competition = nullif(left(trim(coalesce(p_s->>'competition','')),80),''),
+      notes = left(coalesce(p_s->>'notes',''),500), status = coalesce(p_s->>'status','scheduled')
+    where id = sid;
+    return;
+  end if;
+  ser := case when n > 1 then gen_random_uuid() end;
+  for i in 0 .. n-1 loop
+    insert into sessions(trainer_id, day, start_time, end_time, place, school, kind, competition, notes, series, created_by)
+    values ((p_s->>'trainer_id')::uuid, (p_s->>'day')::date + i*7, (p_s->>'start_time')::time, (p_s->>'end_time')::time,
+            coalesce(p_s->>'place','academy'), nullif(trim(coalesce(p_s->>'school','')),''), left(coalesce(p_s->>'kind',''),80),
+            nullif(left(trim(coalesce(p_s->>'competition','')),80),''), left(coalesce(p_s->>'notes',''),500), ser, p_me);
+  end loop;
+end $$;
+
+-- delete one session, or (p_following = true) this one and the later weeks of the same repeat
+create or replace function delete_session(p_me uuid, p_pin text, p_id uuid, p_following boolean)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare s sessions;
+begin
+  if not sched_editor(p_me, p_pin) then raise exception 'Only the timetable admin can edit the schedule'; end if;
+  select * into s from sessions where id = p_id;
+  if s.id is null then return; end if;
+  if coalesce(p_following,false) and s.series is not null then
+    delete from sessions where series = s.series and day >= s.day;
+  else
+    delete from sessions where id = p_id;
+  end if;
+end $$;
+
+-- a trainer marks their own session done (or back to scheduled); the admin can set any status
+create or replace function set_session_status(p_me uuid, p_pin text, p_id uuid, p_status text)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare r text;
+begin
+  r := member_role(p_me, p_pin);
+  if r is null then raise exception 'Wrong PIN'; end if;
+  if p_status not in ('scheduled','done','cancelled') then raise exception 'Unknown status'; end if;
+  if r = 'admin' then
+    update sessions set status = p_status where id = p_id;
+  else
+    if p_status = 'cancelled' then raise exception 'Ask the admin to cancel a session'; end if;
+    update sessions set status = p_status where id = p_id and trainer_id = p_me;
+  end if;
+end $$;
+
+create or replace function save_school(p_me uuid, p_pin text, p_name text, p_remove boolean)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not sched_editor(p_me, p_pin) then raise exception 'Only the timetable admin can edit the schedule'; end if;
+  if coalesce(p_remove,false) then delete from schools where name = p_name;
+  elsif coalesce(trim(p_name),'') <> '' then insert into schools(name) values (left(trim(p_name),80)) on conflict do nothing; end if;
+end $$;
+
+revoke execute on function sched_editor(uuid,text) from public, anon, authenticated;
+grant execute on function get_schedule(uuid,text,date,date), save_session(uuid,text,jsonb,int),
+  delete_session(uuid,text,uuid,boolean), set_session_status(uuid,text,uuid,text), save_school(uuid,text,text,boolean) to anon, authenticated;
+
+insert into schools(name) values ('مدارس ميادين المعرفة'), ('مدارس جدارة') on conflict do nothing;
+
 -- ---------- starting people (CHANGE THE PINs before running; only added if missing) ----------
 create or replace function pg_temp.seed(n text, r text, p text, a boolean) returns void language sql as $$
   insert into members(name, role, pin_hash, active) values (n, r, extensions.crypt(p, extensions.gen_salt('bf')), a)
@@ -248,7 +375,7 @@ select pg_temp.seed('Magdy', 'lead',       'LEAD_PIN',       true);
 select pg_temp.seed('Milaf', 'instructor', 'INSTRUCTOR_PIN', true);
 select pg_temp.seed('Hamza', 'instructor', 'INSTRUCTOR_PIN', true);
 select pg_temp.seed('Rahaf', 'instructor', 'INSTRUCTOR_PIN', true);
-select pg_temp.seed('Hanan', 'instructor', 'INSTRUCTOR_PIN', true);
+select pg_temp.seed('Hanan', 'admin',      'INSTRUCTOR_PIN', true);
 
 -- ---------- starting tasks (only added if missing) ----------
 insert into tasks(id, title, descr, items) values

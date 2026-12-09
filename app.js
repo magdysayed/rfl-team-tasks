@@ -26,7 +26,7 @@ let owner = false;
 const setRole = r => { role = r; admin = r === 'owner' || r === 'lead'; owner = r === 'owner'; };
 function loadSession(){ try { const s = JSON.parse(localStorage.getItem('rfl_tasks_session2') || 'null'); if (s) { me = s.me; pin = s.pin; setRole(s.role); } } catch(e){} }
 function saveSession(){ try { localStorage.setItem('rfl_tasks_session2', JSON.stringify({me, pin, role})); } catch(e){} }
-function logout(){ try { localStorage.removeItem('rfl_tasks_session2'); localStorage.removeItem('rfl_tasks_session'); } catch(e){} me = pin = null; setRole(null); tasks = []; progress = {}; updates = []; loadAll().catch(() => render()); }
+function logout(){ SC.data = null; SC.key = ''; SC.mode = null; SC.filter = ''; try { localStorage.removeItem('rfl_tasks_session2'); localStorage.removeItem('rfl_tasks_session'); } catch(e){} me = pin = null; setRole(null); tasks = []; progress = {}; updates = []; loadAll().catch(() => render()); }
 
 async function rpc(fn, args){ const { error } = await sb.rpc(fn, {p_me: me, p_pin: pin, ...args}); if (error) throw error; await loadAll(); }
 
@@ -45,7 +45,7 @@ async function loadAll(){
 
 // ---------- views ----------
 const view = () => (location.hash || '#dashboard').slice(1) || 'dashboard';
-function setNav(v){ $('#nav').hidden = !me; document.querySelectorAll('#nav .lead').forEach(a => a.hidden = !admin);
+function setNav(v){ if (v.startsWith('schedule')) v = 'schedule'; $('#nav').hidden = !me; document.querySelectorAll('#nav .lead').forEach(a => a.hidden = !admin);
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.v === v || (v.startsWith('task-') && a.dataset.v === 'dashboard')));
   $('#who').innerHTML = me ? `Signed in as ${esc(nm(me))}${role ? ' ('+esc(ROLE[role]||role)+')' : ''} · <button class="out" id="mypin">Change my PIN</button> · <button class="out" id="out">Sign out</button>` : 'Assign. Practise. Report progress.';
   const o = $('#out'); if (o) o.onclick = logout; const mp = $('#mypin'); if (mp) mp.onclick = () => { location.hash = '#pin'; }; }
@@ -57,6 +57,7 @@ function wireOwner(){
 }
 function renderView(){
   if (!sb) return;
+  if (view() === 'schedule' && SC.formOpen) return;
   if (!loaded){ app.innerHTML = '<div class="empty"><p>Loading the team tracker…</p></div>'; return; }
   const v = view(); setNav(v);
   if (!me) return renderLogin();
@@ -64,6 +65,7 @@ function renderView(){
   if (v.startsWith('edit-') && admin) return renderForm(tasks.find(t => t.id === v.slice(5)));
   if (v === 'team' && admin) return renderTeam();
   if (v === 'pin') return renderPin();
+  if (v === 'schedule') return renderSchedule();
   if (v.startsWith('task-')) return renderTask(tasks.find(t => t.id === v.slice(5)));
   if (v === 'mine' || !admin) return renderMine();
   renderDash();
@@ -78,7 +80,7 @@ function renderLogin(){
   $('#lf').addEventListener('submit', async e => { e.preventDefault(); const id = $('#lm').value, p = $('#lp').value.trim(); if (!id || !p) return;
     const { data, error } = await sb.rpc('sign_in', {p_me: id, p_pin: p});
     if (error || !data){ $('#le').textContent = 'Wrong PIN. Ask your lead for your PIN.'; return; }
-    me = id; pin = p; setRole(data); saveSession(); location.hash = admin ? '#dashboard' : '#mine'; loaded = false; render(); loadAll().catch(() => toast('Could not load tasks')); });
+    me = id; pin = p; setRole(data); saveSession(); location.hash = admin ? '#dashboard' : (data === 'admin' ? '#schedule' : '#mine'); loaded = false; render(); loadAll().catch(() => toast('Could not load tasks')); });
 }
 
 function personRows(t){ const a = asg(t); if (!a.length) return '<p class="muted">No one assigned yet. Edit the task to assign people.</p>';
@@ -188,7 +190,7 @@ function renderPin(){
 
 function renderTeam(){
   const canEdit = m => owner || m.role === 'instructor';
-  const roleSel = (cls, cur, i) => `<select class="${cls}" ${i !== undefined ? `data-i="${i}"` : ''}>${['instructor','lead','owner'].map(r => `<option value="${r}" ${cur===r?'selected':''}>${r}</option>`).join('')}</select>`;
+  const roleSel = (cls, cur, i) => `<select class="${cls}" ${i !== undefined ? `data-i="${i}"` : ''}>${['instructor','admin','lead','owner'].map(r => `<option value="${r}" ${cur===r?'selected':''}>${r}</option>`).join('')}</select>`;
   app.innerHTML = `<div class="form" style="max-width:820px"><h2 style="font-size:24px">Team</h2><p class="muted">Each person signs in with their own name and PIN. Instructors only see tasks assigned to them.${owner ? ' As owner you can change roles, rename, reset PINs, remove or delete anyone.' : ' You can add, remove and reset PINs for instructors.'}</p>
     <div class="team">${members.map((m,i) => `<div class="tm ${m.active ? '' : 'off'}"><b>${esc(m.name)}${m.id === me ? ' <small class="muted">(you)</small>' : ''}</b>
       ${owner ? roleSel('rsel', m.role, i) : `<span class="chip">${esc(m.role)}</span>`}${m.active ? '' : '<span class="muted">removed</span>'}
@@ -221,6 +223,188 @@ function renderTeam(){
     rpc('admin_save_member', {p_name:n, p_active:true, p_role: owner ? $('#nr').value : 'instructor', p_new_pin:p}).then(() => toast(n+' added')).catch(fail); });
 }
 
+
+// ---------- schedule (timetable) ----------
+const SC = { week:null, data:null, at:0, key:'', mode:null, filter:'', formOpen:false, loading:false };
+const KINDS = ['BricQ Motion','Quarky','SPIKE Essential','SPIKE Prime','Arduino','3D Printing','Competition'];
+const COMPS = ['VEX','FLL','Codeavour','WRO'];
+const DAYN = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const ymd = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const pd = s => { const [y,m,d] = s.split('-').map(Number); return new Date(y, m-1, d); };
+const addD = (s, n) => { const d = pd(s); d.setDate(d.getDate()+n); return ymd(d); };
+const satOf = s => { const d = pd(s); return addD(s, -((d.getDay()+1) % 7)); };   // weeks start on Saturday
+const t12 = t => { if (!t) return ''; let [h,m] = t.slice(0,5).split(':').map(Number); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return `${h}:${String(m).padStart(2,'0')} ${ap}`; };
+const mins = t => { const [h,m] = t.slice(0,5).split(':').map(Number); return h*60+m; };
+const dayLabel = s => { const d = pd(s); return `${DAYN[d.getDay()]} ${d.getDate()} ${MON[d.getMonth()]}`; };
+const sName = x => x.kind === 'Competition' ? (x.competition ? x.competition+' competition' : 'Competition') : (x.kind || 'Session');
+const sPlace = x => x.place === 'school' ? (x.school || 'School') : 'Academy';
+const sCls = x => `ses ${x.place === 'school' ? 'school' : 'academy'} ${x.kind === 'Competition' ? 'comp' : ''} st-${x.status}`;
+const tName = id => { const t = SC.data && SC.data.trainers.find(x => x.id === id); return t ? t.name : nm(id); };
+
+async function loadSched(force){
+  if (!SC.week) SC.week = satOf(today());
+  const k = SC.week;
+  if (!force && SC.key === k && Date.now() - SC.at < 20000) return;
+  if (SC.loading) return; SC.loading = true;
+  try { const { data, error } = await sb.rpc('get_schedule', {p_me: me, p_pin: pin, p_from: k, p_to: addD(k, 6)});
+    if (error) throw error; SC.data = data; SC.key = k; SC.at = Date.now(); }
+  catch(e){ toast('Could not load the schedule'); }
+  finally { SC.loading = false; }
+  if (view() === 'schedule' && !SC.formOpen) renderSchedule(true);
+}
+
+function renderSchedule(fromLoad){
+  if (!SC.week) SC.week = satOf(today());
+  if (!fromLoad) loadSched(false);
+  if (!SC.data || SC.key !== SC.week){ app.innerHTML = '<div class="empty"><p>Loading the schedule…</p></div>'; return; }
+  const D = SC.data, ed = D.editor, all = D.all, amTrainer = D.trainers.some(t => t.id === me);
+  if (!SC.mode) SC.mode = all ? (innerWidth < 760 ? 'days' : 'table') : 'mine';
+  if (!all) SC.mode = 'mine';
+  const days = [...Array(7)].map((_,i) => addD(SC.week, i)), td = today();
+  let ses = D.sessions; if (SC.mode === 'mine') ses = ses.filter(x => x.trainer_id === me);
+  if (SC.filter && SC.mode !== 'mine') ses = ses.filter(x => x.trainer_id === SC.filter);
+  const live = ses.filter(x => x.status !== 'cancelled');
+  const hrs = l => Math.round(l.reduce((n,x) => n + mins(x.end_time) - mins(x.start_time), 0) / 6) / 10;
+  const unconf = live.filter(x => x.status === 'scheduled' && (x.day < td || (x.day === td && mins(x.end_time) < new Date().getHours()*60 + new Date().getMinutes())));
+  const range = `${pd(days[0]).getDate()} ${MON[pd(days[0]).getMonth()]} – ${pd(days[6]).getDate()} ${MON[pd(days[6]).getMonth()]} ${pd(days[6]).getFullYear()}`;
+  const tabs = all ? `<div class="tabs"><button data-m="table" class="${SC.mode==='table'?'on':''}">Week table</button><button data-m="days" class="${SC.mode==='days'?'on':''}">By day</button>${amTrainer ? `<button data-m="mine" class="${SC.mode==='mine'?'on':''}">My sessions</button>` : ''}</div>` : '';
+  const filt = all && SC.mode !== 'mine' ? `<select id="sf" aria-label="Trainer"><option value="">All trainers</option>${D.trainers.map(t => `<option value="${esc(t.id)}" ${SC.filter===t.id?'selected':''}>${esc(t.name)}</option>`).join('')}</select>` : '';
+  const head = `<div class="shead"><div><h2 style="font-size:26px">${SC.mode === 'mine' ? 'My schedule' : 'Schedule'}</h2><p class="muted" style="margin:2px 0 0">${all && !ed ? 'View only. Hanan (admin) adds and changes sessions.' : ed ? 'Click a session to change it, or + to add one.' : 'Your sessions this week. Tick a session when you have given it.'}</p></div>
+    ${ed ? '<button class="btn" id="sadd">+ Add session</button>' : ''}</div>
+    <div class="wnav"><button class="btn ghost sm" id="wprev" aria-label="Previous week">‹</button><b>${range}</b><button class="btn ghost sm" id="wnext" aria-label="Next week">›</button>
+    ${SC.week !== satOf(td) ? '<button class="btn ghost sm" id="wnow">This week</button>' : ''}<span style="flex:1"></span>${tabs}${filt}</div>
+    <div class="stats"><div class="stat"><b>${live.length}</b><span>sessions this week</span></div><div class="stat"><b>${hrs(live)}</b><span>teaching hours</span></div>
+    <div class="stat"><b>${live.filter(x => x.status === 'done').length}</b><span>marked done</span></div><div class="stat ${unconf.length ? 'alert' : ''}"><b>${unconf.length}</b><span>finished but not ticked</span></div></div>`;
+  const card = (x, showT) => `<button class="${sCls(x)}" data-s="${esc(x.id)}"><span class="tm2">${t12(x.start_time)} – ${t12(x.end_time)}</span>
+     <b>${esc(sName(x))}</b>${showT ? `<span class="who">${esc(tName(x.trainer_id))}</span>` : ''}<span class="pl">${x.place === 'school' ? '🏫 ' : '🏠 '}${esc(sPlace(x))}</span>
+     ${x.notes ? `<span class="nt">${esc(x.notes)}</span>` : ''}${x.status === 'done' ? '<span class="badge ok">✓ Done</span>' : x.status === 'cancelled' ? '<span class="badge no">Cancelled</span>' : ''}</button>`;
+  let body = '';
+  if (SC.mode === 'table'){
+    const tr = D.trainers.filter(t => !SC.filter || t.id === SC.filter);
+    body = `<div class="gridwrap"><table class="sgrid"><thead><tr><th>Trainer</th>${days.map(d => `<th class="${d===td?'today':''}">${esc(DAYN[pd(d).getDay()].slice(0,3))}<small>${pd(d).getDate()} ${MON[pd(d).getMonth()]}</small></th>`).join('')}</tr></thead><tbody>
+      ${tr.map(t => { const mine = D.sessions.filter(x => x.trainer_id === t.id && x.status !== 'cancelled');
+        return `<tr><th><b>${esc(t.name)}</b><small>${mine.length} session${mine.length===1?'':'s'} · ${hrs(mine)} h</small></th>${days.map(d => `<td class="${d===td?'today':''}">${D.sessions.filter(x => x.trainer_id === t.id && x.day === d).map(x => card(x,false)).join('')}${ed ? `<button class="addc" data-t="${esc(t.id)}" data-d="${d}" aria-label="Add session for ${esc(t.name)} on ${esc(dayLabel(d))}">+</button>` : ''}</td>`).join('')}</tr>`; }).join('')}
+      </tbody></table></div>${tr.length ? '' : '<p class="muted">No trainers yet.</p>'}`;
+  } else {
+    body = `<div class="daylist">${days.map(d => { const l = ses.filter(x => x.day === d);
+      return `<section class="dayb ${d===td?'today':''}"><h3>${esc(dayLabel(d))}${d===td ? ' <span class="chip">Today</span>' : ''}</h3>
+        ${l.length ? l.map(x => SC.mode === 'mine' ? mineCard(x) : card(x, true)).join('') : '<p class="muted free">No sessions</p>'}
+        ${ed ? `<button class="addc wide" data-d="${d}">+ Add session on ${esc(DAYN[pd(d).getDay()])}</button>` : ''}</section>`; }).join('')}</div>`;
+  }
+  const schools = ed ? `<details class="box" style="margin-top:18px"><summary style="cursor:pointer;font-weight:600;color:var(--dg)">Schools list (${D.schools.length})</summary>
+    <div class="team">${D.schools.map((s,i) => `<div class="tm"><b>${esc(s)}</b><button class="btn ghost sm" data-rs="${i}">Remove</button></div>`).join('')}</div>
+    <label for="nsch">Add a school</label><div class="actions" style="margin-top:4px"><input id="nsch" maxlength="80" placeholder="School name" style="flex:1"><button class="btn sm" id="asch">Add</button></div></details>` : '';
+  app.innerHTML = head + body + schools;
+
+  app.querySelectorAll('.tabs button').forEach(b => b.onclick = () => { SC.mode = b.dataset.m; renderSchedule(true); });
+  const sf = $('#sf'); if (sf) sf.onchange = () => { SC.filter = sf.value; renderSchedule(true); };
+  $('#wprev').onclick = () => { SC.week = addD(SC.week, -7); renderSchedule(); };
+  $('#wnext').onclick = () => { SC.week = addD(SC.week, 7); renderSchedule(); };
+  const wn = $('#wnow'); if (wn) wn.onclick = () => { SC.week = satOf(td); renderSchedule(); };
+  app.querySelectorAll('[data-s]').forEach(b => b.onclick = () => { const x = D.sessions.find(s => s.id === b.dataset.s); if (ed) sessionForm(x); else sessionInfo(x); });
+  app.querySelectorAll('.mark').forEach(b => b.onclick = e => { e.stopPropagation(); markSession(b.dataset.id, b.dataset.to); });
+  if (ed){
+    $('#sadd').onclick = () => sessionForm(null, {day: days.includes(td) ? td : days[0]});
+    app.querySelectorAll('.addc').forEach(b => b.onclick = () => sessionForm(null, {trainer_id: b.dataset.t || SC.filter || '', day: b.dataset.d}));
+    app.querySelectorAll('[data-rs]').forEach(b => b.onclick = () => schoolRpc(D.schools[+b.dataset.rs], true));
+    $('#asch').onclick = () => { const n = $('#nsch').value.trim(); if (n) schoolRpc(n, false); };
+  }
+}
+
+function mineCard(x){
+  const past = x.day < today() || (x.day === today() && mins(x.end_time) <= new Date().getHours()*60 + new Date().getMinutes());
+  return `<div class="${sCls(x)} mine"><span class="tm2">${t12(x.start_time)} – ${t12(x.end_time)}</span><b>${esc(sName(x))}</b>
+    <span class="pl">${x.place === 'school' ? '🏫 ' : '🏠 '}${esc(sPlace(x))}</span>${x.notes ? `<span class="nt">${esc(x.notes)}</span>` : ''}
+    ${x.status === 'cancelled' ? '<span class="badge no">Cancelled</span>' : x.status === 'done' ? `<span class="badge ok">✓ Done</span> <button class="out mark" data-id="${esc(x.id)}" data-to="scheduled">Undo</button>`
+      : `<button class="btn sm mark" data-id="${esc(x.id)}" data-to="done">${past ? 'Mark as done' : 'Mark as done'}</button>`}</div>`;
+}
+
+async function markSession(id, to){
+  const { error } = await sb.rpc('set_session_status', {p_me: me, p_pin: pin, p_id: id, p_status: to});
+  if (error){ toast(error.message || 'Could not save'); return; }
+  toast(to === 'done' ? 'Marked as done' : 'Saved'); loadSched(true);
+}
+async function schoolRpc(name, remove){
+  const { error } = await sb.rpc('save_school', {p_me: me, p_pin: pin, p_name: name, p_remove: remove});
+  if (error){ toast(error.message || 'Could not save'); return; }
+  toast(remove ? 'School removed' : 'School added'); loadSched(true);
+}
+
+function overlay(html){
+  SC.formOpen = true; const o = document.createElement('div'); o.className = 'ov'; o.innerHTML = `<div class="ovbox" role="dialog" aria-modal="true">${html}</div>`;
+  document.body.appendChild(o); const close = () => { o.remove(); SC.formOpen = false; renderSchedule(true); };
+  o.addEventListener('click', e => { if (e.target === o) close(); }); document.addEventListener('keydown', function k(e){ if (e.key === 'Escape'){ document.removeEventListener('keydown', k); if (document.body.contains(o)) close(); } });
+  return {o, close};
+}
+
+function sessionInfo(x){
+  const {o, close} = overlay(`<h2 style="font-size:22px">${esc(sName(x))}</h2><p><b>${esc(tName(x.trainer_id))}</b><br>${esc(dayLabel(x.day))} · ${t12(x.start_time)} – ${t12(x.end_time)}<br>${x.place === 'school' ? '🏫 ' : '🏠 '}${esc(sPlace(x))}</p>
+    ${x.notes ? `<p style="white-space:pre-wrap">${esc(x.notes)}</p>` : ''}<p>Status: <b>${x.status === 'done' ? 'Done' : x.status === 'cancelled' ? 'Cancelled' : 'Scheduled'}</b></p>
+    <div class="actions">${x.trainer_id === me && x.status !== 'cancelled' ? `<button class="btn" id="imk">${x.status === 'done' ? 'Undo done' : 'Mark as done'}</button>` : ''}<button class="btn ghost" id="icl">Close</button></div>`);
+  o.querySelector('#icl').onclick = close;
+  const mk = o.querySelector('#imk'); if (mk) mk.onclick = () => { close(); markSession(x.id, x.status === 'done' ? 'scheduled' : 'done'); };
+}
+
+function sessionForm(x, pre){
+  const D = SC.data, v = x || {trainer_id:'', day:today(), start_time:'16:00', end_time:'17:30', place:'academy', school:'', kind:'', competition:'', notes:'', status:'scheduled', ...(pre||{})};
+  const kindOther = v.kind && !KINDS.includes(v.kind), compOther = v.competition && !COMPS.includes(v.competition);
+  const schoolOther = v.place === 'school' && v.school && !D.schools.includes(v.school);
+  const {o, close} = overlay(`<form id="sfm" class="sform"><h2 style="font-size:22px">${x ? 'Edit session' : 'Add session'}</h2>
+    <label>Trainer</label><div class="chips" id="ftr">${D.trainers.map(t => `<button type="button" data-v="${esc(t.id)}" class="${v.trainer_id===t.id?'on':''}">${esc(t.name)}</button>`).join('')}</div>
+    <div class="three"><div><label for="fday">Date</label><input type="date" id="fday" value="${esc(v.day)}" required></div>
+      <div><label for="fst">From</label><input type="time" id="fst" value="${esc(v.start_time.slice(0,5))}" required step="300"></div>
+      <div><label for="fen">To</label><input type="time" id="fen" value="${esc(v.end_time.slice(0,5))}" required step="300"></div></div>
+    <p class="muted" id="fdl" style="margin:4px 0 0"></p>
+    <label>Where</label><div class="chips" id="fpl"><button type="button" data-v="academy" class="${v.place!=='school'?'on':''}">🏠 Academy</button><button type="button" data-v="school" class="${v.place==='school'?'on':''}">🏫 School</button></div>
+    <div id="fschw" ${v.place==='school'?'':'hidden'}><label>School</label><div class="chips" id="fsch">${D.schools.map(s => `<button type="button" data-v="${esc(s)}" class="${v.school===s?'on':''}">${esc(s)}</button>`).join('')}<button type="button" data-v="__other" class="${schoolOther?'on':''}">+ Other school</button></div>
+      <input id="fscho" maxlength="80" placeholder="New school name (it is added to the list)" value="${schoolOther ? esc(v.school) : ''}" ${schoolOther?'':'hidden'}></div>
+    <label>Session</label><div class="chips" id="fk">${KINDS.map(k => `<button type="button" data-v="${esc(k)}" class="${v.kind===k?'on':''}">${esc(k)}</button>`).join('')}<button type="button" data-v="__other" class="${kindOther?'on':''}">Other…</button></div>
+    <input id="fko" maxlength="80" placeholder="Session name" value="${kindOther ? esc(v.kind) : ''}" ${kindOther?'':'hidden'}>
+    <div id="fcw" ${v.kind==='Competition'?'':'hidden'}><label>Competition</label><div class="chips" id="fc">${COMPS.map(k => `<button type="button" data-v="${esc(k)}" class="${v.competition===k?'on':''}">${esc(k)}</button>`).join('')}<button type="button" data-v="__other" class="${compOther?'on':''}">Other…</button></div>
+      <input id="fco" maxlength="80" placeholder="Competition name" value="${compOther ? esc(v.competition) : ''}" ${compOther?'':'hidden'}></div>
+    <label for="fno">Notes (optional)</label><input id="fno" maxlength="500" placeholder="Group, level, room, parent contact…" value="${esc(v.notes)}">
+    ${x ? `<label for="fsta">Status</label><select id="fsta">${[['scheduled','Scheduled'],['done','Done'],['cancelled','Cancelled']].map(([k,l]) => `<option value="${k}" ${v.status===k?'selected':''}>${l}</option>`).join('')}</select>`
+        : `<label for="frep">Repeat</label><select id="frep"><option value="1">Only this day</option>${[4,8,12,16,24].map(n => `<option value="${n}">Every week for ${n} weeks</option>`).join('')}</select>`}
+    <div class="err" id="fer"></div>
+    <div class="actions"><button class="btn" type="submit" id="fsave">${x ? 'Save changes' : 'Add session'}</button><button class="btn ghost" type="button" id="fcan">Cancel</button>
+      ${x ? `<span style="flex:1"></span><button class="btn warn" type="button" id="fdel">Delete</button>${x.series ? '<button class="btn warn" type="button" id="fdelf">Delete this and later weeks</button>' : ''}` : ''}</div></form>`);
+  const q = s => o.querySelector(s);
+  const pick = (id, cb) => q(id).querySelectorAll('button').forEach(b => b.onclick = () => { q(id).querySelectorAll('button').forEach(c => c.classList.toggle('on', c === b)); cb && cb(b.dataset.v); });
+  const val = id => { const b = q(id+' button.on'); return b ? b.dataset.v : ''; };
+  pick('#ftr'); pick('#fpl', p => { q('#fschw').hidden = p !== 'school'; });
+  pick('#fsch', s => { q('#fscho').hidden = s !== '__other'; if (s === '__other') q('#fscho').focus(); });
+  pick('#fk', k => { q('#fko').hidden = k !== '__other'; q('#fcw').hidden = k !== 'Competition'; if (k === '__other') q('#fko').focus(); });
+  pick('#fc', c => { q('#fco').hidden = c !== '__other'; if (c === '__other') q('#fco').focus(); });
+  const dl = () => { const d = q('#fday').value; q('#fdl').textContent = d ? dayLabel(d) : ''; }; q('#fday').oninput = dl; dl();
+  q('#fst').onchange = () => { const s = q('#fst').value, e = q('#fen').value; if (s && (!e || e <= s)){ const m = Math.min(mins(s)+90, 23*60+55); q('#fen').value = `${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`; } };
+  q('#fcan').onclick = close;
+  let warned = false;
+  q('#sfm').onsubmit = async e => { e.preventDefault(); const er = q('#fer'); er.textContent = '';
+    const s = { id: x ? x.id : '', trainer_id: val('#ftr'), day: q('#fday').value, start_time: q('#fst').value, end_time: q('#fen').value, place: val('#fpl') || 'academy',
+      school: val('#fsch') === '__other' ? q('#fscho').value.trim() : val('#fsch'), kind: val('#fk') === '__other' ? q('#fko').value.trim() : val('#fk'),
+      competition: val('#fk') === 'Competition' ? (val('#fc') === '__other' ? q('#fco').value.trim() : val('#fc')) : '', notes: q('#fno').value.trim(), status: x ? q('#fsta').value : 'scheduled' };
+    if (!s.trainer_id){ er.textContent = 'Choose a trainer.'; return; }
+    if (!s.day || !s.start_time || !s.end_time){ er.textContent = 'Choose the date and time.'; return; }
+    if (s.end_time <= s.start_time){ er.textContent = 'The end time must be after the start time.'; return; }
+    if (s.place === 'school' && !s.school){ er.textContent = 'Choose the school.'; return; }
+    if (s.place !== 'school') s.school = '';
+    const clash = D.sessions.find(y => y.id !== s.id && y.trainer_id === s.trainer_id && y.day === s.day && y.status !== 'cancelled' && mins(y.start_time) < mins(s.end_time) && mins(s.start_time) < mins(y.end_time));
+    if (clash && !warned){ warned = true; er.textContent = `${tName(s.trainer_id)} already has ${sName(clash)} at ${t12(clash.start_time)} – ${t12(clash.end_time)} that day. Press save again to keep both.`; return; }
+    const b = q('#fsave'); b.disabled = true;
+    const { error } = await sb.rpc('save_session', {p_me: me, p_pin: pin, p_s: s, p_repeat_weeks: x ? 1 : +q('#frep').value});
+    if (error){ er.textContent = error.message || 'Could not save'; b.disabled = false; return; }
+    toast(x ? 'Session saved' : (+(q('#frep') ? q('#frep').value : 1) > 1 ? 'Sessions added for '+q('#frep').value+' weeks' : 'Session added'));
+    if (s.day < SC.week || s.day > addD(SC.week, 6)) SC.week = satOf(s.day);
+    o.remove(); SC.formOpen = false; SC.at = 0; loadSched(true); };
+  const del = async following => { const { error } = await sb.rpc('delete_session', {p_me: me, p_pin: pin, p_id: x.id, p_following: following});
+    if (error){ q('#fer').textContent = error.message; return; } toast(following ? 'Sessions deleted' : 'Session deleted'); o.remove(); SC.formOpen = false; loadSched(true); };
+  if (x){
+    const d1 = q('#fdel'); d1.onclick = () => { if (d1.dataset.sure) return del(false); d1.dataset.sure = 1; d1.textContent = 'Click again to delete'; };
+    const d2 = q('#fdelf'); if (d2) d2.onclick = () => { if (d2.dataset.sure) return del(true); d2.dataset.sure = 1; d2.textContent = 'Click again: delete this and later weeks'; };
+  }
+}
+
 // ---------- start ----------
 window.addEventListener('hashchange', render);
 if (!window.supabase || !CFG.SUPABASE_URL || CFG.SUPABASE_URL.startsWith('PASTE')){
@@ -229,6 +413,6 @@ if (!window.supabase || !CFG.SUPABASE_URL || CFG.SUPABASE_URL.startsWith('PASTE'
   sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
   loadSession();
   loadAll().catch(() => { app.innerHTML = '<div class="empty"><p>Could not reach the database. Check your connection, or that setup.sql was run in Supabase.</p></div>'; });
-  setInterval(() => { if (document.visibilityState === 'visible' && !document.activeElement.matches('textarea,input[type=text],input:not([type])')) loadAll().catch(() => {}); }, (CFG.REFRESH_SECONDS || 15) * 1000);
+  setInterval(() => { if (document.visibilityState !== 'visible' || SC.formOpen) return; if (view() === 'schedule' && me) { loadSched(false); return; } if (!document.activeElement.matches('textarea,input[type=text],input:not([type])')) loadAll().catch(() => {}); }, (CFG.REFRESH_SECONDS || 15) * 1000);
 }
 })();
